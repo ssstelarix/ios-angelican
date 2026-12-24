@@ -1,0 +1,232 @@
+--- a/bsd/dev/angelican_touch.c
++++ b/bsd/dev/angelican_touch.c
+@@ -152,6 +152,7 @@
+ 	unsigned consecutive_errors;
+ 	bool mapped;
+ 	bool started;
++	bool focaltech;
+ };
+ 
+ static struct angelican_touch_state g_touch = {
+@@ -875,6 +876,192 @@
+ 	}
+ }
+ 
++/*
++ * FocalTech FT8006S-family support (angelica panel variant).
++ *
++ * Some Redmi 9C units ship with a FocalTech fts_ts controller on SPI3
++ * instead of the Novatek part: IC ID 0x8632, IRQ GPIO0, reset GPIO174,
++ * spi-max-frequency 9.6 MHz.  The firmware lives in the panel flash, so
++ * unlike the Novatek path there is nothing to upload; reset the part,
++ * verify the chip ID, then poll the touch report.
++ *
++ * SPI framing follows the vendor focaltech_spi.c protocol: a 4-byte
++ * header (address, command, length big-endian), 3 dummy bytes, then the
++ * payload.  Reads use command 0xa0 and append a CRC-Kermit over the
++ * returned data; the status byte echoed at rx[3] must have bits 0xa0
++ * clear.
++ */
++#define FTS_RESET_GPIO      174u
++#define FTS_REG_CHIP_ID     0xa3u
++#define FTS_REG_CHIP_ID2    0x9fu
++#define FTS_TOUCH_ADDR      0x01u
++#define FTS_TOUCH_LEN       (2u + 6u * TOUCH_FINGERS)
++#define FTS_GPIO_DIR        0x000u
++#define FTS_GPIO_DOUT       0x100u
++
++static void
++ang_touch_gpio_output(unsigned pin, unsigned value)
++{
++	uint32_t dir_offset = FTS_GPIO_DIR + 0x10u * (pin / 32u);
++	uint32_t dout_offset = FTS_GPIO_DOUT + 0x10u * (pin / 32u);
++	uint32_t bit = 1u << (pin % 32u);
++	uint32_t dir = ang_touch_read(g_touch.gpio, dir_offset);
++	uint32_t dout = ang_touch_read(g_touch.gpio, dout_offset);
++
++	ang_touch_gpio_mode(pin, 0);
++	ang_touch_write(g_touch.gpio, dir_offset, dir | bit);
++	ang_touch_write(g_touch.gpio, dout_offset,
++	    value ? (dout | bit) : (dout & ~bit));
++}
++
++static uint16_t
++ang_fts_crc(const uint8_t *data, uint32_t length)
++{
++	uint16_t crc = 0xffffu;
++
++	for (uint32_t i = 0; i < length; i++) {
++		crc ^= data[i];
++		for (unsigned j = 0; j < 8; j++) {
++			if ((crc & 1u) != 0) {
++				crc = (uint16_t)((crc >> 1) ^ 0x8408u);
++			} else {
++				crc = (uint16_t)(crc >> 1);
++			}
++		}
++	}
++	return crc;
++}
++
++static int
++ang_fts_read(uint8_t addr, uint8_t *data, uint32_t length)
++{
++	uint8_t tx[4 + 3 + FTS_TOUCH_LEN + 2];
++	uint8_t rx[sizeof(tx)];
++	uint32_t total = 4u + 3u + length + 2u;
++	uint16_t crc;
++	uint16_t crc_read;
++
++	if (length > FTS_TOUCH_LEN) {
++		return -1;
++	}
++	for (uint32_t i = 0; i < total; i++) {
++		tx[i] = 0;
++		rx[i] = 0;
++	}
++	tx[0] = addr;
++	tx[1] = 0xa0u;
++	tx[2] = (uint8_t)(length >> 8);
++	tx[3] = (uint8_t)length;
++	if (ang_touch_spi_xfer(tx, rx, total) != 0) {
++		return -1;
++	}
++	ang_touch_delay_us(150);
++	if ((rx[3] & 0xa0u) != 0) {
++		return -1;
++	}
++	crc = ang_fts_crc(&rx[7], length);
++	crc_read = (uint16_t)(rx[7 + length] |
++	    ((uint16_t)rx[7 + length + 1] << 8));
++	if (crc != crc_read) {
++		return -1;
++	}
++	for (uint32_t i = 0; i < length; i++) {
++		data[i] = rx[7 + i];
++	}
++	return 0;
++}
++
++static void
++ang_fts_reset(void)
++{
++	ang_touch_gpio_output(FTS_RESET_GPIO, 0);
++	ang_touch_wait_ms(10);
++	ang_touch_gpio_output(FTS_RESET_GPIO, 1);
++	ang_touch_wait_ms(200);
++}
++
++static int
++ang_fts_probe(void)
++{
++	uint8_t idh = 0;
++	uint8_t idl = 0;
++
++	for (unsigned tick = 0; tick < 8; tick++) {
++		ang_touch_spi_init(tick, 0);
++		ang_fts_reset();
++		if (ang_fts_read(FTS_REG_CHIP_ID, &idh, 1) == 0 &&
++		    ang_fts_read(FTS_REG_CHIP_ID2, &idl, 1) == 0) {
++			printf("ANGELICAN TOUCH: FocalTech chip id %02x%02x tick=%u\n",
++			    idh, idl, tick);
++			if (idh == 0x86u && (idl == 0x32u || idl == 0x42u)) {
++				g_touch.focaltech = true;
++				g_touch.abs_x = TOUCH_SCREEN_X;
++				g_touch.abs_y = TOUCH_SCREEN_Y;
++				g_touch.active_mask = 0;
++				g_touch.consecutive_errors = 0;
++				return 0;
++			}
++		}
++	}
++	printf("ANGELICAN TOUCH: FocalTech probe failed (id %02x%02x)\n",
++	    idh, idl);
++	return -1;
++}
++
++static int
++ang_fts_read_report(void)
++{
++	uint8_t data[FTS_TOUCH_LEN];
++	uint32_t seen = 0;
++	uint32_t finger_num;
++
++	if (ang_fts_read(FTS_TOUCH_ADDR, data, sizeof(data)) != 0) {
++		return -1;
++	}
++	if ((data[1] == 0xefu && data[2] == 0xefu && data[3] == 0xefu) ||
++	    (data[1] == 0xffu && data[2] == 0xffu && data[3] == 0xffu)) {
++		/* Firmware not running; force a re-probe. */
++		return -1;
++	}
++	finger_num = data[1] & 0x0fu;
++	if (finger_num > TOUCH_FINGERS) {
++		return -1;
++	}
++	for (unsigned i = 0; i < TOUCH_FINGERS; i++) {
++		uint32_t base = 2u + 6u * i;
++		uint32_t flag = data[base] >> 6;
++		uint32_t id = data[base + 2] >> 4;
++		uint32_t x = (((uint32_t)data[base] & 0x0fu) << 8) |
++		    data[base + 1];
++		uint32_t y = (((uint32_t)data[base + 2] & 0x0fu) << 8) |
++		    data[base + 3];
++
++		if (id >= TOUCH_FINGERS || flag == 1u || flag == 3u) {
++			continue;
++		}
++		if (x > TOUCH_SCREEN_X || y > TOUCH_SCREEN_Y) {
++			continue;
++		}
++		seen |= 1u << id;
++		if ((g_touch.active_mask & (1u << id)) == 0 ||
++		    g_touch.last_x[id] != (int)x ||
++		    g_touch.last_y[id] != (int)y) {
++			angelican_hid_touch((int)id, 1, (int)x, (int)y);
++			g_touch.last_x[id] = (int)x;
++			g_touch.last_y[id] = (int)y;
++		}
++	}
++	for (unsigned finger = 0; finger < TOUCH_FINGERS; finger++) {
++		uint32_t bit = 1u << finger;
++		if ((g_touch.active_mask & bit) != 0 && (seen & bit) == 0) {
++			angelican_hid_touch((int)finger, 0,
++			    g_touch.last_x[finger], g_touch.last_y[finger]);
++		}
++	}
++	g_touch.active_mask = seen;
++	return 0;
++}
++
+ static int
+ ang_touch_controller_start(void)
+ {
+@@ -905,7 +1092,7 @@
+ 		if (ang_touch_identify(id) != 0) {
+ 			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
+ 			    g_spi_cmd, g_spi_status);
+-			return -1;
++			return ang_fts_probe();
+ 		}
+ 		event_base = ang_touch_pick_event_base(id);
+ 		g_touch.cfg = ang_touch_config_for_base(event_base);
+@@ -1007,8 +1194,9 @@
+ 			ang_touch_wait_ms(2000);
+ 			continue;
+ 		}
+-		while (g_touch.cfg != NULL) {
+-			if (ang_touch_read_report() != 0) {
++		while (g_touch.cfg != NULL || g_touch.focaltech) {
++			if ((g_touch.focaltech ? ang_fts_read_report() :
++			    ang_touch_read_report()) != 0) {
+ 				g_touch.consecutive_errors++;
+ 				if (g_touch.consecutive_errors == 1 ||
+ 				    (g_touch.consecutive_errors % 4u) == 0) {
+@@ -1019,6 +1207,7 @@
+ 				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
+ 					ang_touch_release_all();
+ 					g_touch.cfg = NULL;
++					g_touch.focaltech = false;
+ 					g_touch.page = 0xffffffffu;
+ 					break;
+ 				}
