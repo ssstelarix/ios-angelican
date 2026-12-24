@@ -19,7 +19,7 @@
  };
  
  static struct angelican_touch_state g_touch = {
-@@ -875,6 +880,696 @@
+@@ -875,6 +880,729 @@
  	}
  }
  
@@ -89,8 +89,17 @@
 +#define FTS_FW_ADT_FALLBACK_PROP "angelican-fts-firmware"
 +#define FTS_FW_APP_INFO_OFF 0x100u
 +#define FTS_FW_MAX_BYTES    (256u * 1024u)
-+#define FTS_PRAM_CHUNK      32u /* vendor FTS_FLASH_PACKET_LENGTH; max 128 */
-+#define FTS_WRITE_BUF       (4u + 3u + FTS_PRAM_CHUNK)
++/*
++ * Keep every SPI transaction inside the MT6765 32-byte FIFO so the
++ * driver does not depend on the unproven multi-chunk pause/resume path
++ * in ang_touch_spi_xfer().  Vendor ft8006s_spi uses the same framing;
++ * 25-byte PRAM payloads make 4 header + 3 dummy + 25 data = 32 bytes,
++ * and 23-byte reads make 4 header + 3 dummy + 23 data + 2 CRC = 32.
++ */
++#define FTS_SPI_FIFO_BYTES  32u
++#define FTS_READ_CHUNK      (FTS_SPI_FIFO_BYTES - 4u - 3u - 2u)
++#define FTS_PRAM_CHUNK      (FTS_SPI_FIFO_BYTES - 4u - 3u)
++#define FTS_WRITE_BUF       FTS_SPI_FIFO_BYTES
 +#define FTS_SPI_RETRIES     3u
 +#define FTS_MAX_PRAM_TRIES  5u
 +
@@ -197,7 +206,7 @@
 +	uint8_t rx[sizeof(tx)];
 +	uint32_t total = 4u + 3u + length + 2u;
 +
-+	if (length == 0 || length > FTS_TOUCH_LEN) {
++	if (length == 0 || length > FTS_READ_CHUNK) {
 +		return -1;
 +	}
 +	for (unsigned attempt = 0; attempt < FTS_SPI_RETRIES; attempt++) {
@@ -284,8 +293,9 @@
 +static void
 +ang_fts_reset_pulse(void)
 +{
++	/* Vendor fts_reset_proc(0) + delay_init=12 ms for the 0x8632. */
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 0);
-+	ang_touch_wait_ms(5);
++	ang_touch_wait_ms(1);
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 1);
 +	ang_touch_wait_ms(12);
 +}
@@ -441,7 +451,7 @@
 +	uint8_t reset_cmd = FTS_CMD_RESET;
 +	uint8_t id[2] = { 0, 0 };
 +
-+	for (unsigned tries = 0; tries < 2; tries++) {
++	for (unsigned tries = 0; tries < 5; tries++) {
 +		ang_fts_reset_pulse();
 +		for (unsigned j = 0; j < 3; j++) {
 +			ang_fts_diag_set("enter-boot-write-55");
@@ -659,6 +669,26 @@
 +	return -1;
 +}
 +
++/* Read consecutive registers in FIFO-sized chunks (CRC checked per chunk). */
++static int
++ang_fts_read_chunks(uint8_t addr, uint8_t *data, uint32_t length)
++{
++	uint32_t offset = 0;
++
++	while (offset < length) {
++		uint32_t n = length - offset;
++		if (n > FTS_READ_CHUNK) {
++			n = FTS_READ_CHUNK;
++		}
++		if (ang_fts_read((uint8_t)(addr + offset), data + offset,
++		    n) != 0) {
++			return -1;
++		}
++		offset += n;
++	}
++	return 0;
++}
++
 +static int
 +ang_fts_read_report(void)
 +{
@@ -666,12 +696,15 @@
 +	uint32_t seen = 0;
 +	uint32_t finger_num;
 +
-+	if (ang_fts_read(FTS_TOUCH_ADDR, data, sizeof(data)) != 0) {
++	if (ang_fts_read_chunks(FTS_TOUCH_ADDR, data, sizeof(data)) != 0) {
 +		return -1;
 +	}
 +	if ((data[1] == 0xefu && data[2] == 0xefu && data[3] == 0xefu) ||
 +	    (data[1] == 0xffu && data[2] == 0xffu && data[3] == 0xffu)) {
 +		/* Firmware not running; force a re-probe. */
++		return -1;
++	}
++	if ((data[0] & 0xf0u) != 0x90u) {
 +		return -1;
 +	}
 +	finger_num = data[1] & 0x0fu;
@@ -716,7 +749,7 @@
  static int
  ang_touch_controller_start(void)
  {
-@@ -905,7 +1600,7 @@
+@@ -905,7 +1633,7 @@
  		if (ang_touch_identify(id) != 0) {
  			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
  			    g_spi_cmd, g_spi_status);
@@ -725,7 +758,7 @@
  		}
  		event_base = ang_touch_pick_event_base(id);
  		g_touch.cfg = ang_touch_config_for_base(event_base);
-@@ -1007,8 +1702,9 @@
+@@ -1007,8 +1735,9 @@
  			ang_touch_wait_ms(2000);
  			continue;
  		}
@@ -737,7 +770,7 @@
  				g_touch.consecutive_errors++;
  				if (g_touch.consecutive_errors == 1 ||
  				    (g_touch.consecutive_errors % 4u) == 0) {
-@@ -1019,6 +1715,7 @@
+@@ -1019,6 +1748,7 @@
  				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
  					ang_touch_release_all();
  					g_touch.cfg = NULL;
