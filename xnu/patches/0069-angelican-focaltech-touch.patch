@@ -19,7 +19,7 @@
  };
  
  static struct angelican_touch_state g_touch = {
-@@ -875,6 +880,604 @@
+@@ -875,6 +880,696 @@
  	}
  }
  
@@ -36,7 +36,7 @@
 + * (observed on hardware at several SPI clock settings).  The vendor
 + * firmware image (focaltech_aa_ts_fw_helitai.bin for the 0x8632 "AA"
 + * variant) is proprietary, so it is not compiled in; the user adds it
-+ * locally to the ADT as the /chosen property "angelican-fts-firmware"
++ * locally to the ADT as /angelican-fts property "firmware"
 + * and this driver reads it back through SecureDT.  If a previous boot
 + * stage (LK/Android) already loaded the firmware and it is still
 + * running, the no-reset application probe below uses it as-is.
@@ -65,6 +65,7 @@
 +#define FTS_GPIO_DOUT       0x100u
 +
 +#define FTS_CMD_START1      0x55u
++#define FTS_CMD_RESET       0x07u
 +#define FTS_CMD_READ_ID     0x90u
 +#define FTS_CMD_SET_PRAM    0xadu
 +#define FTS_CMD_WRITE_PRAM  0xaeu
@@ -88,13 +89,54 @@
 +#define FTS_FW_ADT_FALLBACK_PROP "angelican-fts-firmware"
 +#define FTS_FW_APP_INFO_OFF 0x100u
 +#define FTS_FW_MAX_BYTES    (256u * 1024u)
-+#define FTS_PRAM_CHUNK      512u
++#define FTS_PRAM_CHUNK      32u /* vendor FTS_FLASH_PACKET_LENGTH; max 128 */
 +#define FTS_WRITE_BUF       (4u + 3u + FTS_PRAM_CHUNK)
 +#define FTS_SPI_RETRIES     3u
 +#define FTS_MAX_PRAM_TRIES  5u
 +
 +static uint8_t g_fts_tx[FTS_WRITE_BUF];
 +static uint8_t g_fts_rx[FTS_WRITE_BUF];
++
++/* Last-failure diagnostics, reprinted on every probe retry (v5). */
++static struct {
++	const char *stage;
++	unsigned tick;
++	unsigned sample;
++	unsigned attempt;
++	uint32_t offset;
++	uint32_t length;
++	uint8_t idh;
++	uint8_t idl;
++	uint8_t status;
++	uint8_t fin;
++	uint8_t chip;
++	uint8_t raw0;
++	uint8_t raw1;
++	uint16_t tp_ecc;
++	uint16_t host_ecc;
++	uint16_t crc_calc;
++	uint16_t crc_read;
++	int spi_ret;
++} g_fts_diag = { .stage = "none" };
++
++static void
++ang_fts_diag_set(const char *stage)
++{
++	g_fts_diag.stage = stage;
++}
++
++static void
++ang_fts_diag_print(const char *when)
++{
++	printf("ANGELICAN TOUCH: FocalTech last failure (%s) stage=%s attempt=%u tick=%u sample=%u off=0x%x len=%u bootid=%02x%02x raw=%02x%02x status=0x%02x spi_ret=%d crc_calc=0x%04x crc_read=0x%04x fin=0x%02x chip=0x%02x tp_ecc=0x%04x host_ecc=0x%04x\n",
++	    when, g_fts_diag.stage, g_fts_diag.attempt,
++	    g_fts_diag.tick, g_fts_diag.sample, g_fts_diag.offset,
++	    g_fts_diag.length, g_fts_diag.idh, g_fts_diag.idl,
++	    g_fts_diag.raw0, g_fts_diag.raw1, g_fts_diag.status,
++	    g_fts_diag.spi_ret, g_fts_diag.crc_calc, g_fts_diag.crc_read,
++	    g_fts_diag.fin, g_fts_diag.chip, g_fts_diag.tp_ecc,
++	    g_fts_diag.host_ecc);
++}
 +
 +static void
 +ang_touch_gpio_output(unsigned pin, unsigned value)
@@ -170,16 +212,22 @@
 +		tx[1] = 0xa0u;
 +		tx[2] = (uint8_t)(length >> 8);
 +		tx[3] = (uint8_t)length;
-+		if (ang_touch_spi_xfer(tx, rx, total) != 0) {
++		g_fts_diag.spi_ret = ang_touch_spi_xfer(tx, rx, total);
++		if (g_fts_diag.spi_ret != 0) {
 +			continue;
 +		}
 +		ang_touch_delay_us(150);
++		g_fts_diag.status = rx[3];
++		g_fts_diag.raw0 = rx[7];
++		g_fts_diag.raw1 = (length > 1) ? rx[8] : 0;
 +		if ((rx[3] & 0xa0u) != 0) {
 +			continue;
 +		}
 +		crc = ang_fts_crc(&rx[7], length);
 +		crc_read = (uint16_t)(rx[7 + length] |
 +		    ((uint16_t)rx[7 + length + 1] << 8));
++		g_fts_diag.crc_calc = crc;
++		g_fts_diag.crc_read = crc_read;
 +		if (crc != crc_read) {
 +			continue;
 +		}
@@ -220,10 +268,12 @@
 +		for (uint32_t i = 0; i < datalen; i++) {
 +			g_fts_tx[7u + i] = buf[1u + i];
 +		}
-+		if (ang_touch_spi_xfer(g_fts_tx, g_fts_rx, total) != 0) {
++		g_fts_diag.spi_ret = ang_touch_spi_xfer(g_fts_tx, g_fts_rx, total);
++		if (g_fts_diag.spi_ret != 0) {
 +			continue;
 +		}
 +		ang_touch_delay_us(150);
++		g_fts_diag.status = g_fts_rx[3];
 +		if ((g_fts_rx[3] & 0xa0u) == 0) {
 +			return 0;
 +		}
@@ -388,21 +438,37 @@
 +ang_fts_enter_boot(uint8_t *rom_idh, uint8_t *rom_idl)
 +{
 +	uint8_t cmd = FTS_CMD_START1;
++	uint8_t reset_cmd = FTS_CMD_RESET;
 +	uint8_t id[2] = { 0, 0 };
 +
 +	for (unsigned tries = 0; tries < 2; tries++) {
 +		ang_fts_reset_pulse();
 +		for (unsigned j = 0; j < 3; j++) {
++			ang_fts_diag_set("enter-boot-write-55");
 +			if (ang_fts_write(&cmd, 1) != 0) {
 +				continue;
 +			}
 +			ang_touch_wait_ms(12);
-+			if (ang_fts_read(FTS_CMD_READ_ID, id, 2) == 0 &&
-+			    id[0] == 0x86u &&
-+			    (id[1] == 0x32u || id[1] == 0x42u)) {
-+				*rom_idh = id[0];
-+				*rom_idl = id[1];
-+				return 0;
++			ang_fts_diag_set("enter-boot-read-90");
++			if (ang_fts_read(FTS_CMD_READ_ID, id, 2) == 0) {
++				g_fts_diag.idh = id[0];
++				g_fts_diag.idl = id[1];
++				if (id[0] == 0x86u &&
++				    (id[1] == 0x32u || id[1] == 0x42u)) {
++					*rom_idh = id[0];
++					*rom_idl = id[1];
++					return 0;
++				}
++				if (id[0] == 0x86u &&
++				    (id[1] == 0xc2u || id[1] == 0xe2u)) {
++					/* Vendor: pramboot -> cmd 0x07 resets to romboot. */
++					ang_fts_diag_set("pramboot-reset-07");
++					(void)ang_fts_write(&reset_cmd, 1);
++					ang_touch_wait_ms(10);
++				}
++			} else {
++				g_fts_diag.idh = g_fts_diag.raw0;
++				g_fts_diag.idl = g_fts_diag.raw1;
 +			}
 +		}
 +	}
@@ -423,6 +489,7 @@
 +	uint16_t tp_ecc;
 +	bool ecc_done = false;
 +
++	ang_fts_diag_set("download-start");
 +	printf("ANGELICAN TOUCH: FocalTech downloading firmware to PRAM (%u bytes, %u-byte chunks)\n",
 +	    code_length, FTS_PRAM_CHUNK);
 +	for (uint32_t off = 0; off < code_length; off += FTS_PRAM_CHUNK) {
@@ -436,6 +503,9 @@
 +		set_addr[1] = (uint8_t)(off >> 16);
 +		set_addr[2] = (uint8_t)(off >> 8);
 +		set_addr[3] = (uint8_t)off;
++		g_fts_diag.offset = off;
++		g_fts_diag.length = n;
++		ang_fts_diag_set("set-pram-addr-ad");
 +		if (ang_fts_write(set_addr, sizeof(set_addr)) != 0) {
 +			printf("ANGELICAN TOUCH: FocalTech set PRAM addr 0x%x failed\n",
 +			    off);
@@ -445,6 +515,7 @@
 +		for (uint32_t i = 0; i < n; i++) {
 +			pkt[1u + i] = fw[off + i];
 +		}
++		ang_fts_diag_set("write-pram-ae");
 +		if (ang_fts_write(pkt, 1u + n) != 0) {
 +			printf("ANGELICAN TOUCH: FocalTech write PRAM off 0x%x len %u failed\n",
 +			    off, n);
@@ -457,6 +528,9 @@
 +	}
 +
 +	host_ecc = ang_fts_host_ecc(fw, code_length);
++	g_fts_diag.host_ecc = host_ecc;
++	g_fts_diag.offset = 0;
++	g_fts_diag.length = code_length;
 +	ecc_cmd[0] = FTS_CMD_ECC_CALC;
 +	ecc_cmd[1] = 0;
 +	ecc_cmd[2] = 0;
@@ -464,6 +538,7 @@
 +	ecc_cmd[4] = (uint8_t)(code_length >> 16);
 +	ecc_cmd[5] = (uint8_t)(code_length >> 8);
 +	ecc_cmd[6] = (uint8_t)code_length;
++	ang_fts_diag_set("ecc-trigger-cc");
 +	if (ang_fts_write(ecc_cmd, sizeof(ecc_cmd)) != 0) {
 +		printf("ANGELICAN TOUCH: FocalTech ECC trigger failed\n");
 +		return -1;
@@ -472,8 +547,11 @@
 +	for (unsigned i = 0; i < 100; i++) {
 +		uint8_t fin = 0;
 +
-+		if (ang_fts_read(FTS_CMD_ECC_FINISH, &fin, 1) == 0 &&
-+		    fin == FTS_ECC_OK_VAL) {
++		ang_fts_diag_set("ecc-finish-ce");
++		if (ang_fts_read(FTS_CMD_ECC_FINISH, &fin, 1) == 0) {
++			g_fts_diag.fin = fin;
++		}
++		if (fin == FTS_ECC_OK_VAL) {
 +			ecc_done = true;
 +			break;
 +		}
@@ -483,11 +561,14 @@
 +		printf("ANGELICAN TOUCH: FocalTech ECC wait timeout\n");
 +		return -1;
 +	}
++	ang_fts_diag_set("ecc-read-cd");
 +	if (ang_fts_read(FTS_CMD_ECC_READ, tp_ecc_raw, 2) != 0) {
 +		printf("ANGELICAN TOUCH: FocalTech ECC read failed\n");
 +		return -1;
 +	}
 +	tp_ecc = (uint16_t)(((uint16_t)tp_ecc_raw[0] << 8) | tp_ecc_raw[1]);
++	g_fts_diag.tp_ecc = tp_ecc;
++	ang_fts_diag_set("ecc-mismatch");
 +	if (tp_ecc != host_ecc) {
 +		printf("ANGELICAN TOUCH: FocalTech ECC mismatch tp=0x%04x host=0x%04x\n",
 +		    tp_ecc, host_ecc);
@@ -496,13 +577,16 @@
 +	printf("ANGELICAN TOUCH: FocalTech PRAM ECC ok (0x%04x), starting app\n",
 +	    tp_ecc);
 +
++	ang_fts_diag_set("start-app-08");
 +	if (ang_fts_write(&start_cmd, 1) != 0) {
 +		printf("ANGELICAN TOUCH: FocalTech START_APP failed\n");
 +		return -1;
 +	}
 +	ang_touch_wait_ms(50);
++	ang_fts_diag_set("app-chip-id-a3");
 +	if (ang_fts_read(FTS_REG_CHIP_ID, &chip_id, 1) != 0 ||
 +	    chip_id != 0x86u) {
++		g_fts_diag.chip = chip_id;
 +		printf("ANGELICAN TOUCH: FocalTech app did not come up after START_APP (chip=0x%02x)\n",
 +		    chip_id);
 +		return -1;
@@ -532,14 +616,18 @@
 +	 */
 +	fw = ang_fts_adt_firmware(&fw_length, &code_length);
 +	if (fw == NULL) {
++		ang_fts_diag_set("adt-firmware-missing");
++		ang_fts_diag_print("retry");
 +		return -1;
 +	}
 +	if (g_touch.fts_pram_attempts >= FTS_MAX_PRAM_TRIES) {
 +		printf("ANGELICAN TOUCH: FocalTech PRAM download failed %u times; giving up resets, app-probe only\n",
 +		    g_touch.fts_pram_attempts);
++		ang_fts_diag_print("retry-after-cap");
 +		return -1;
 +	}
 +	g_touch.fts_pram_attempts++;
++	g_fts_diag.attempt = g_touch.fts_pram_attempts;
 +
 +	for (unsigned s = 0; s < 2; s++) {
 +		for (unsigned t = 0; t < sizeof(ticks) / sizeof(ticks[0]); t++) {
@@ -547,6 +635,8 @@
 +			uint8_t rom_idl = 0;
 +
 +			ang_touch_spi_init(ticks[t], s);
++			g_fts_diag.tick = ticks[t];
++			g_fts_diag.sample = s;
 +			if (ang_fts_enter_boot(&rom_idh, &rom_idl) != 0) {
 +				continue;
 +			}
@@ -560,10 +650,12 @@
 +			}
 +			printf("ANGELICAN TOUCH: FocalTech PRAM download failed at tick=%u sample=%u\n",
 +			    ticks[t], s);
++			ang_fts_diag_print("attempt-failed");
 +			return -1;
 +		}
 +	}
 +	printf("ANGELICAN TOUCH: FocalTech boot ROM did not answer (no 8632/8642 id)\n");
++	ang_fts_diag_print("attempt-failed");
 +	return -1;
 +}
 +
@@ -624,7 +716,7 @@
  static int
  ang_touch_controller_start(void)
  {
-@@ -905,7 +1508,7 @@
+@@ -905,7 +1600,7 @@
  		if (ang_touch_identify(id) != 0) {
  			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
  			    g_spi_cmd, g_spi_status);
@@ -633,7 +725,7 @@
  		}
  		event_base = ang_touch_pick_event_base(id);
  		g_touch.cfg = ang_touch_config_for_base(event_base);
-@@ -1007,8 +1610,9 @@
+@@ -1007,8 +1702,9 @@
  			ang_touch_wait_ms(2000);
  			continue;
  		}
@@ -645,7 +737,7 @@
  				g_touch.consecutive_errors++;
  				if (g_touch.consecutive_errors == 1 ||
  				    (g_touch.consecutive_errors % 4u) == 0) {
-@@ -1019,6 +1623,7 @@
+@@ -1019,6 +1715,7 @@
  				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
  					ang_touch_release_all();
  					g_touch.cfg = NULL;
