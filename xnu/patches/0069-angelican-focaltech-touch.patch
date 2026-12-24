@@ -8,7 +8,7 @@
  };
  
  static struct angelican_touch_state g_touch = {
-@@ -875,6 +876,192 @@
+@@ -875,6 +876,209 @@
  	}
  }
  
@@ -111,9 +111,9 @@
 +ang_fts_reset(void)
 +{
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 0);
-+	ang_touch_wait_ms(10);
++	ang_touch_wait_ms(20);
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 1);
-+	ang_touch_wait_ms(200);
++	ang_touch_wait_ms(300);
 +}
 +
 +static int
@@ -122,20 +122,37 @@
 +	uint8_t idh = 0;
 +	uint8_t idl = 0;
 +
-+	for (unsigned tick = 0; tick < 8; tick++) {
-+		ang_touch_spi_init(tick, 0);
-+		ang_fts_reset();
-+		if (ang_fts_read(FTS_REG_CHIP_ID, &idh, 1) == 0 &&
-+		    ang_fts_read(FTS_REG_CHIP_ID2, &idl, 1) == 0) {
-+			printf("ANGELICAN TOUCH: FocalTech chip id %02x%02x tick=%u\n",
-+			    idh, idl, tick);
-+			if (idh == 0x86u && (idl == 0x32u || idl == 0x42u)) {
-+				g_touch.focaltech = true;
-+				g_touch.abs_x = TOUCH_SCREEN_X;
-+				g_touch.abs_y = TOUCH_SCREEN_Y;
-+				g_touch.active_mask = 0;
-+				g_touch.consecutive_errors = 0;
-+				return 0;
++	/*
++	 * FT8006S is a TDDI part: the reset line also touches the display
++	 * side, so try talking to the already-running panel first, and
++	 * only pulse reset if that fails.  Sweep SPI clock and sample
++	 * phase, and re-read the ID a few times after each reset to let
++	 * the firmware finish booting from panel flash.
++	 */
++	for (unsigned pass = 0; pass < 2; pass++) {
++		for (unsigned tick = 0; tick < 8; tick++) {
++			for (unsigned sample = 0; sample < 2; sample++) {
++				ang_touch_spi_init(tick, sample);
++				if (pass != 0) {
++					ang_fts_reset();
++				}
++				for (unsigned attempt = 0; attempt < 5; attempt++) {
++					if (ang_fts_read(FTS_REG_CHIP_ID, &idh, 1) == 0 &&
++					    ang_fts_read(FTS_REG_CHIP_ID2, &idl, 1) == 0) {
++						printf("ANGELICAN TOUCH: FocalTech chip id %02x%02x tick=%u sample=%u pass=%u\n",
++						    idh, idl, tick, sample, pass);
++						if (idh == 0x86u &&
++						    (idl == 0x32u || idl == 0x42u)) {
++							g_touch.focaltech = true;
++							g_touch.abs_x = TOUCH_SCREEN_X;
++							g_touch.abs_y = TOUCH_SCREEN_Y;
++							g_touch.active_mask = 0;
++							g_touch.consecutive_errors = 0;
++							return 0;
++						}
++					}
++					ang_touch_wait_ms(50);
++				}
 +			}
 +		}
 +	}
@@ -201,7 +218,7 @@
  static int
  ang_touch_controller_start(void)
  {
-@@ -905,7 +1092,7 @@
+@@ -905,7 +1109,7 @@
  		if (ang_touch_identify(id) != 0) {
  			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
  			    g_spi_cmd, g_spi_status);
@@ -210,7 +227,7 @@
  		}
  		event_base = ang_touch_pick_event_base(id);
  		g_touch.cfg = ang_touch_config_for_base(event_base);
-@@ -1007,8 +1194,9 @@
+@@ -1007,8 +1211,9 @@
  			ang_touch_wait_ms(2000);
  			continue;
  		}
@@ -222,7 +239,7 @@
  				g_touch.consecutive_errors++;
  				if (g_touch.consecutive_errors == 1 ||
  				    (g_touch.consecutive_errors % 4u) == 0) {
-@@ -1019,6 +1207,7 @@
+@@ -1019,6 +1224,7 @@
  				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
  					ang_touch_release_all();
  					g_touch.cfg = NULL;
