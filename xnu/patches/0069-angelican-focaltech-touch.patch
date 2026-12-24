@@ -19,7 +19,7 @@
  };
  
  static struct angelican_touch_state g_touch = {
-@@ -875,6 +880,729 @@
+@@ -875,6 +880,795 @@
  	}
  }
  
@@ -65,6 +65,7 @@
 +#define FTS_GPIO_DOUT       0x100u
 +
 +#define FTS_CMD_START1      0x55u
++#define FTS_CMD_START2      0xaau
 +#define FTS_CMD_RESET       0x07u
 +#define FTS_CMD_READ_ID     0x90u
 +#define FTS_CMD_SET_PRAM    0xadu
@@ -89,17 +90,12 @@
 +#define FTS_FW_ADT_FALLBACK_PROP "angelican-fts-firmware"
 +#define FTS_FW_APP_INFO_OFF 0x100u
 +#define FTS_FW_MAX_BYTES    (256u * 1024u)
-+/*
-+ * Keep every SPI transaction inside the MT6765 32-byte FIFO so the
-+ * driver does not depend on the unproven multi-chunk pause/resume path
-+ * in ang_touch_spi_xfer().  Vendor ft8006s_spi uses the same framing;
-+ * 25-byte PRAM payloads make 4 header + 3 dummy + 25 data = 32 bytes,
-+ * and 23-byte reads make 4 header + 3 dummy + 23 data + 2 CRC = 32.
-+ */
-+#define FTS_SPI_FIFO_BYTES  32u
-+#define FTS_READ_CHUNK      (FTS_SPI_FIFO_BYTES - 4u - 3u - 2u)
-+#define FTS_PRAM_CHUNK      (FTS_SPI_FIFO_BYTES - 4u - 3u)
-+#define FTS_WRITE_BUF       FTS_SPI_FIFO_BYTES
++/* v7: keep every SPI transfer inside the MT6765 32-byte FIFO.
++ * Write total = 4 header + 3 dummy + chunk; 24 (even) -> 31 bytes.
++ * Read total = 4 + 3 + data + 2 CRC; data chunk 23 -> 32 bytes. */
++#define FTS_PRAM_CHUNK      24u
++#define FTS_READ_CHUNK      23u
++#define FTS_WRITE_BUF       (4u + 3u + FTS_PRAM_CHUNK)
 +#define FTS_SPI_RETRIES     3u
 +#define FTS_MAX_PRAM_TRIES  5u
 +
@@ -202,7 +198,7 @@
 +static int
 +ang_fts_read(uint8_t addr, uint8_t *data, uint32_t length)
 +{
-+	uint8_t tx[4 + 3 + FTS_TOUCH_LEN + 2];
++	uint8_t tx[4 + 3 + FTS_READ_CHUNK + 2];
 +	uint8_t rx[sizeof(tx)];
 +	uint32_t total = 4u + 3u + length + 2u;
 +
@@ -290,14 +286,50 @@
 +	return -1;
 +}
 +
++/* Read back GPIO174 mode/DIR/DOUT bit fields (v7 diagnostic). */
 +static void
-+ang_fts_reset_pulse(void)
++ang_fts_gpio174_log(const char *when)
 +{
-+	/* Vendor fts_reset_proc(0) + delay_init=12 ms for the 0x8632. */
++	uint32_t mode_off = 0x300u + 0x10u * (FTS_RESET_GPIO / 8u);
++	uint32_t dir_off = FTS_GPIO_DIR + 0x10u * (FTS_RESET_GPIO / 32u);
++	uint32_t dout_off = FTS_GPIO_DOUT + 0x10u * (FTS_RESET_GPIO / 32u);
++	uint32_t mode = (ang_touch_read(g_touch.gpio, mode_off) >>
++	    ((FTS_RESET_GPIO % 8u) * 4u)) & 0xfu;
++	uint32_t dir = (ang_touch_read(g_touch.gpio, dir_off) >>
++	    (FTS_RESET_GPIO % 32u)) & 1u;
++	uint32_t dout = (ang_touch_read(g_touch.gpio, dout_off) >>
++	    (FTS_RESET_GPIO % 32u)) & 1u;
++
++	printf("ANGELICAN TOUCH: FocalTech GPIO174 %s mode=%u dir=%u dout=%u\n",
++	    when, mode, dir, dout);
++}
++
++static bool g_fts_visual_pulse_done;
++
++/*
++ * Reset pulse: low for low_ms, then high; the caller waits the
++ * post-release delay D being swept.  On the first probe only, one
++ * 500 ms low pulse is done first as a visual test (log before/after
++ * so it can be matched against what the screen does), plus GPIO174
++ * readback around it.
++ */
++static void
++ang_fts_reset_pulse(unsigned low_ms)
++{
++	if (!g_fts_visual_pulse_done) {
++		g_fts_visual_pulse_done = true;
++		ang_fts_gpio174_log("before-visual-pulse");
++		printf("ANGELICAN TOUCH: FocalTech visual reset pulse start (GPIO174 low 500ms)\n");
++		ang_touch_gpio_output(FTS_RESET_GPIO, 0);
++		ang_fts_gpio174_log("during-visual-pulse-low");
++		ang_touch_wait_ms(500);
++		ang_touch_gpio_output(FTS_RESET_GPIO, 1);
++		ang_fts_gpio174_log("after-visual-pulse-high");
++		printf("ANGELICAN TOUCH: FocalTech visual reset pulse done\n");
++	}
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 0);
-+	ang_touch_wait_ms(1);
++	ang_touch_wait_ms(low_ms);
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 1);
-+	ang_touch_wait_ms(12);
 +}
 +
 +static int
@@ -443,42 +475,85 @@
 +	return NULL;
 +}
 +
-+/* Enter boot-ROM mode at the current SPI settings; read the ROM ID. */
++/*
++ * Enter boot-ROM mode at the current SPI settings; read the ROM ID.
++ *
++ * v7 diagnostic sweep: v6 failed here (bootid=a520, read CRC valid),
++ * so sweep the two variables never varied: post-reset-release delay
++ * D in {5,12,25,35} ms and the start-command form:
++ *   variant 0: 0x55 alone (previous behaviour, control)
++ *   variant 1: 0x55, 1 ms, 0xaa as separate writes
++ *   variant 2: 0x55, 30 ms, 0xaa as separate writes
++ *   variant 3: {0x55,0xaa} in one write (vendor fts_read_bootid /
++ *              fts_fwupg_get_boot_state form)
++ * Every combination is logged; the first 8632/8642 wins and the
++ * caller proceeds to the PRAM download.  Pramboot ids 86c2/86e2 get
++ * the vendor 0x07 reset and the sweep continues.
++ */
 +static int
 +ang_fts_enter_boot(uint8_t *rom_idh, uint8_t *rom_idl)
 +{
-+	uint8_t cmd = FTS_CMD_START1;
++	static const unsigned delays[] = { 5, 12, 25, 35 };
++	uint8_t start1 = FTS_CMD_START1;
++	uint8_t start2 = FTS_CMD_START2;
++	uint8_t start_pair[2] = { FTS_CMD_START1, FTS_CMD_START2 };
 +	uint8_t reset_cmd = FTS_CMD_RESET;
-+	uint8_t id[2] = { 0, 0 };
 +
-+	for (unsigned tries = 0; tries < 5; tries++) {
-+		ang_fts_reset_pulse();
-+		for (unsigned j = 0; j < 3; j++) {
++	for (unsigned d = 0; d < sizeof(delays) / sizeof(delays[0]); d++) {
++		for (unsigned variant = 0; variant < 4; variant++) {
++			uint8_t id[2] = { 0, 0 };
++			int write_ret;
++			int read_ret;
++
++			ang_fts_reset_pulse(5);
++			ang_touch_wait_ms(delays[d]);
 +			ang_fts_diag_set("enter-boot-write-55");
-+			if (ang_fts_write(&cmd, 1) != 0) {
-+				continue;
++			if (variant == 0) {
++				write_ret = ang_fts_write(&start1, 1);
++			} else if (variant == 3) {
++				write_ret = ang_fts_write(start_pair,
++				    sizeof(start_pair));
++			} else {
++				write_ret = ang_fts_write(&start1, 1);
++				if (write_ret == 0) {
++					ang_touch_wait_ms(variant == 1 ? 1 : 30);
++					write_ret = ang_fts_write(&start2, 1);
++				}
 +			}
 +			ang_touch_wait_ms(12);
 +			ang_fts_diag_set("enter-boot-read-90");
-+			if (ang_fts_read(FTS_CMD_READ_ID, id, 2) == 0) {
++			read_ret = ang_fts_read(FTS_CMD_READ_ID, id, 2);
++			if (read_ret == 0) {
 +				g_fts_diag.idh = id[0];
 +				g_fts_diag.idl = id[1];
-+				if (id[0] == 0x86u &&
-+				    (id[1] == 0x32u || id[1] == 0x42u)) {
-+					*rom_idh = id[0];
-+					*rom_idl = id[1];
-+					return 0;
-+				}
-+				if (id[0] == 0x86u &&
-+				    (id[1] == 0xc2u || id[1] == 0xe2u)) {
-+					/* Vendor: pramboot -> cmd 0x07 resets to romboot. */
-+					ang_fts_diag_set("pramboot-reset-07");
-+					(void)ang_fts_write(&reset_cmd, 1);
-+					ang_touch_wait_ms(10);
-+				}
 +			} else {
-+				g_fts_diag.idh = g_fts_diag.raw0;
-+				g_fts_diag.idl = g_fts_diag.raw1;
++				id[0] = g_fts_diag.raw0;
++				id[1] = g_fts_diag.raw1;
++				g_fts_diag.idh = id[0];
++				g_fts_diag.idl = id[1];
++			}
++			printf("ANGELICAN TOUCH: FocalTech enter-boot sweep D=%ums variant=%u write_ret=%d read_ret=%d bootid=%02x%02x raw=%02x%02x status=0x%02x crc_ok=%u\n",
++			    delays[d], variant, write_ret, read_ret,
++			    id[0], id[1], g_fts_diag.raw0, g_fts_diag.raw1,
++			    g_fts_diag.status,
++			    (g_fts_diag.crc_calc == g_fts_diag.crc_read) ? 1u : 0u);
++			if (read_ret != 0) {
++				continue;
++			}
++			if (id[0] == 0x86u &&
++			    (id[1] == 0x32u || id[1] == 0x42u)) {
++				printf("ANGELICAN TOUCH: FocalTech enter-boot WINNER D=%ums variant=%u bootid=%02x%02x\n",
++				    delays[d], variant, id[0], id[1]);
++				*rom_idh = id[0];
++				*rom_idl = id[1];
++				return 0;
++			}
++			if (id[0] == 0x86u &&
++			    (id[1] == 0xc2u || id[1] == 0xe2u)) {
++				/* Vendor: pramboot -> cmd 0x07 resets to romboot. */
++				ang_fts_diag_set("pramboot-reset-07");
++				(void)ang_fts_write(&reset_cmd, 1);
++				ang_touch_wait_ms(10);
 +			}
 +		}
 +	}
@@ -669,26 +744,6 @@
 +	return -1;
 +}
 +
-+/* Read consecutive registers in FIFO-sized chunks (CRC checked per chunk). */
-+static int
-+ang_fts_read_chunks(uint8_t addr, uint8_t *data, uint32_t length)
-+{
-+	uint32_t offset = 0;
-+
-+	while (offset < length) {
-+		uint32_t n = length - offset;
-+		if (n > FTS_READ_CHUNK) {
-+			n = FTS_READ_CHUNK;
-+		}
-+		if (ang_fts_read((uint8_t)(addr + offset), data + offset,
-+		    n) != 0) {
-+			return -1;
-+		}
-+		offset += n;
-+	}
-+	return 0;
-+}
-+
 +static int
 +ang_fts_read_report(void)
 +{
@@ -696,15 +751,26 @@
 +	uint32_t seen = 0;
 +	uint32_t finger_num;
 +
-+	if (ang_fts_read_chunks(FTS_TOUCH_ADDR, data, sizeof(data)) != 0) {
++	/* Split 62-byte report into FIFO-sized reads at shifted addrs
++	 * 0x01/0x18/0x2f (23+23+16), CRC checked per chunk. */
++	for (uint32_t off = 0; off < sizeof(data); ) {
++		uint32_t n = sizeof(data) - off;
++
++		if (n > FTS_READ_CHUNK) {
++			n = FTS_READ_CHUNK;
++		}
++		if (ang_fts_read((uint8_t)(FTS_TOUCH_ADDR + off),
++			    &data[off], n) != 0) {
++			return -1;
++		}
++		off += n;
++	}
++	if ((data[0] & 0xf0u) != 0x90u) {
 +		return -1;
 +	}
 +	if ((data[1] == 0xefu && data[2] == 0xefu && data[3] == 0xefu) ||
 +	    (data[1] == 0xffu && data[2] == 0xffu && data[3] == 0xffu)) {
 +		/* Firmware not running; force a re-probe. */
-+		return -1;
-+	}
-+	if ((data[0] & 0xf0u) != 0x90u) {
 +		return -1;
 +	}
 +	finger_num = data[1] & 0x0fu;
@@ -749,7 +815,7 @@
  static int
  ang_touch_controller_start(void)
  {
-@@ -905,7 +1633,7 @@
+@@ -905,7 +1699,7 @@
  		if (ang_touch_identify(id) != 0) {
  			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
  			    g_spi_cmd, g_spi_status);
@@ -758,7 +824,7 @@
  		}
  		event_base = ang_touch_pick_event_base(id);
  		g_touch.cfg = ang_touch_config_for_base(event_base);
-@@ -1007,8 +1735,9 @@
+@@ -1007,8 +1801,9 @@
  			ang_touch_wait_ms(2000);
  			continue;
  		}
@@ -770,7 +836,7 @@
  				g_touch.consecutive_errors++;
  				if (g_touch.consecutive_errors == 1 ||
  				    (g_touch.consecutive_errors % 4u) == 0) {
-@@ -1019,6 +1748,7 @@
+@@ -1019,6 +1814,7 @@
  				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
  					ang_touch_release_all();
  					g_touch.cfg = NULL;
