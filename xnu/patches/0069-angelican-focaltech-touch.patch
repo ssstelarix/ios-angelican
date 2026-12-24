@@ -1,39 +1,92 @@
 --- a/bsd/dev/angelican_touch.c
 +++ b/bsd/dev/angelican_touch.c
-@@ -152,6 +152,7 @@
+@@ -6,6 +6,7 @@
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
+ 
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -152,6 +153,12 @@
  	unsigned consecutive_errors;
  	bool mapped;
  	bool started;
 +	bool focaltech;
++	unsigned fts_tick;
++	unsigned fts_sample;
++	unsigned fts_pram_attempts;
++	bool fts_fw_missing_logged;
++	bool fts_attempts_logged;
  };
  
  static struct angelican_touch_state g_touch = {
-@@ -875,6 +876,209 @@
+@@ -875,6 +882,561 @@
  	}
  }
  
 +/*
-+ * FocalTech FT8006S-family support (angelica panel variant).
++ * FocalTech FT8006S / FT8632 support (angelica panel variant).
 + *
 + * Some Redmi 9C units ship with a FocalTech fts_ts controller on SPI3
 + * instead of the Novatek part: IC ID 0x8632, IRQ GPIO0, reset GPIO174,
-+ * spi-max-frequency 9.6 MHz.  The firmware lives in the panel flash, so
-+ * unlike the Novatek path there is nothing to upload; reset the part,
-+ * verify the chip ID, then poll the touch report.
++ * spi-max-frequency 9.6 MHz.
++ *
++ * The part is a flashless TDDI: touch firmware does not live in panel
++ * flash and must be downloaded to PRAM on every boot.  Reading the
++ * application chip-ID registers before that download returns 0xa5a5
++ * (observed on hardware at several SPI clock settings).  The vendor
++ * firmware image (focaltech_aa_ts_fw_helitai.bin for the 0x8632 "AA"
++ * variant) is proprietary, so it is not compiled in; the user adds it
++ * locally to the ADT as the /chosen property "angelican-fts-firmware"
++ * and this driver reads it back through SecureDT.  If a previous boot
++ * stage (LK/Android) already loaded the firmware and it is still
++ * running, the no-reset application probe below uses it as-is.
 + *
 + * SPI framing follows the vendor focaltech_spi.c protocol: a 4-byte
-+ * header (address, command, length big-endian), 3 dummy bytes, then the
-+ * payload.  Reads use command 0xa0 and append a CRC-Kermit over the
-+ * returned data; the status byte echoed at rx[3] must have bits 0xa0
-+ * clear.
++ * header (address/command, command byte, length big-endian), 3 dummy
++ * bytes, then the payload.  Reads use command 0xa0 and append a
++ * CRC-Kermit over the returned data; writes use command 0x00.  The
++ * status byte echoed at rx[3] must have bits 0xa0 clear.
++ *
++ * Boot-ROM sequence (from the FT8632Touch driver in the user's earlier
++ * ios-angelica repo, itself following the vendor driver): reset pulse,
++ * write command 0x55, read address 0x90 for the ROM ID (86 32 / 86 42),
++ * write PRAM with commands 0xad (set address) and 0xae (write data),
++ * verify ECC with 0xcc (trigger) / 0xce (finish == 0xa5) / 0xcd (read),
++ * then START_APP 0x08.  Only after that are the application registers
++ * 0xa3 (chip ID) and 0xa6 (firmware version) meaningful.
 + */
 +#define FTS_RESET_GPIO      174u
 +#define FTS_REG_CHIP_ID     0xa3u
 +#define FTS_REG_CHIP_ID2    0x9fu
++#define FTS_REG_FW_VER      0xa6u
 +#define FTS_TOUCH_ADDR      0x01u
 +#define FTS_TOUCH_LEN       (2u + 6u * TOUCH_FINGERS)
 +#define FTS_GPIO_DIR        0x000u
 +#define FTS_GPIO_DOUT       0x100u
++
++#define FTS_CMD_START1      0x55u
++#define FTS_CMD_READ_ID     0x90u
++#define FTS_CMD_SET_PRAM    0xadu
++#define FTS_CMD_WRITE_PRAM  0xaeu
++#define FTS_CMD_START_APP   0x08u
++#define FTS_CMD_ECC_CALC    0xccu
++#define FTS_CMD_ECC_READ    0xcdu
++#define FTS_CMD_ECC_FINISH  0xceu
++#define FTS_ECC_OK_VAL      0xa5u
++
++#define FTS_FW_ADT_PATH     "/chosen"
++#define FTS_FW_ADT_PROP     "angelican-fts-firmware"
++#define FTS_FW_APP_INFO_OFF 0x100u
++#define FTS_FW_MAX_BYTES    (256u * 1024u)
++#define FTS_PRAM_CHUNK      512u
++#define FTS_WRITE_BUF       (4u + 3u + FTS_PRAM_CHUNK)
++#define FTS_SPI_RETRIES     3u
++#define FTS_MAX_PRAM_TRIES  5u
++
++static uint8_t g_fts_tx[FTS_WRITE_BUF];
++static uint8_t g_fts_rx[FTS_WRITE_BUF];
 +
 +static void
 +ang_touch_gpio_output(unsigned pin, unsigned value)
@@ -61,11 +114,30 @@
 +			if ((crc & 1u) != 0) {
 +				crc = (uint16_t)((crc >> 1) ^ 0x8408u);
 +			} else {
-+				crc = (uint16_t)(crc >> 1);
++				crc >>= 1;
 +			}
 +		}
 +	}
 +	return crc;
++}
++
++/* Host-side ECC over the PRAM image, as in the vendor driver. */
++static uint16_t
++ang_fts_host_ecc(const uint8_t *data, uint32_t length)
++{
++	uint16_t ecc = 0;
++
++	for (uint32_t i = 0; i + 1u < length; i += 2u) {
++		ecc ^= (uint16_t)(((uint16_t)data[i] << 8) | data[i + 1u]);
++		for (unsigned j = 0; j < 16; j++) {
++			if ((ecc & 1u) != 0) {
++				ecc = (uint16_t)((ecc >> 1) ^ 0x8408u);
++			} else {
++				ecc >>= 1;
++			}
++		}
++	}
++	return ecc;
 +}
 +
 +static int
@@ -74,90 +146,383 @@
 +	uint8_t tx[4 + 3 + FTS_TOUCH_LEN + 2];
 +	uint8_t rx[sizeof(tx)];
 +	uint32_t total = 4u + 3u + length + 2u;
-+	uint16_t crc;
-+	uint16_t crc_read;
 +
-+	if (length > FTS_TOUCH_LEN) {
++	if (length == 0 || length > FTS_TOUCH_LEN) {
 +		return -1;
 +	}
-+	for (uint32_t i = 0; i < total; i++) {
-+		tx[i] = 0;
-+		rx[i] = 0;
++	for (unsigned attempt = 0; attempt < FTS_SPI_RETRIES; attempt++) {
++		uint16_t crc;
++		uint16_t crc_read;
++
++		for (uint32_t i = 0; i < total; i++) {
++			tx[i] = 0;
++			rx[i] = 0;
++		}
++		tx[0] = addr;
++		tx[1] = 0xa0u;
++		tx[2] = (uint8_t)(length >> 8);
++		tx[3] = (uint8_t)length;
++		if (ang_touch_spi_xfer(tx, rx, total) != 0) {
++			continue;
++		}
++		ang_touch_delay_us(150);
++		if ((rx[3] & 0xa0u) != 0) {
++			continue;
++		}
++		crc = ang_fts_crc(&rx[7], length);
++		crc_read = (uint16_t)(rx[7 + length] |
++		    ((uint16_t)rx[7 + length + 1] << 8));
++		if (crc != crc_read) {
++			continue;
++		}
++		for (uint32_t i = 0; i < length; i++) {
++			data[i] = rx[7 + i];
++		}
++		return 0;
 +	}
-+	tx[0] = addr;
-+	tx[1] = 0xa0u;
-+	tx[2] = (uint8_t)(length >> 8);
-+	tx[3] = (uint8_t)length;
-+	if (ang_touch_spi_xfer(tx, rx, total) != 0) {
++	return -1;
++}
++
++/*
++ * Write framing mirroring ang_fts_read: buf[0] is the command/address
++ * byte, the remaining len-1 bytes are the payload.  A single-byte
++ * command is sent as a bare 4-byte header with length 0 and no dummy
++ * bytes, matching the vendor driver.
++ */
++static int
++ang_fts_write(const uint8_t *buf, uint32_t length)
++{
++	uint32_t datalen;
++	uint32_t total;
++
++	if (buf == NULL || length == 0 || length - 1u > FTS_PRAM_CHUNK) {
 +		return -1;
 +	}
-+	ang_touch_delay_us(150);
-+	if ((rx[3] & 0xa0u) != 0) {
-+		return -1;
++	datalen = length - 1u;
++	total = 4u + (datalen != 0 ? 3u + datalen : 0u);
++	for (unsigned attempt = 0; attempt < FTS_SPI_RETRIES; attempt++) {
++		for (uint32_t i = 0; i < total; i++) {
++			g_fts_tx[i] = 0;
++			g_fts_rx[i] = 0;
++		}
++		g_fts_tx[0] = buf[0];
++		g_fts_tx[1] = 0x00u;
++		g_fts_tx[2] = (uint8_t)(datalen >> 8);
++		g_fts_tx[3] = (uint8_t)datalen;
++		for (uint32_t i = 0; i < datalen; i++) {
++			g_fts_tx[7u + i] = buf[1u + i];
++		}
++		if (ang_touch_spi_xfer(g_fts_tx, g_fts_rx, total) != 0) {
++			continue;
++		}
++		ang_touch_delay_us(150);
++		if ((g_fts_rx[3] & 0xa0u) == 0) {
++			return 0;
++		}
 +	}
-+	crc = ang_fts_crc(&rx[7], length);
-+	crc_read = (uint16_t)(rx[7 + length] |
-+	    ((uint16_t)rx[7 + length + 1] << 8));
-+	if (crc != crc_read) {
-+		return -1;
-+	}
-+	for (uint32_t i = 0; i < length; i++) {
-+		data[i] = rx[7 + i];
-+	}
-+	return 0;
++	return -1;
 +}
 +
 +static void
-+ang_fts_reset(void)
++ang_fts_reset_pulse(void)
 +{
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 0);
-+	ang_touch_wait_ms(20);
++	ang_touch_wait_ms(5);
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 1);
-+	ang_touch_wait_ms(300);
++	ang_touch_wait_ms(12);
++}
++
++static int
++ang_fts_enable(unsigned tick, unsigned sample, uint8_t chip_id,
++    uint8_t fw_ver, const char *source)
++{
++	g_touch.focaltech = true;
++	g_touch.fts_tick = tick;
++	g_touch.fts_sample = sample;
++	g_touch.abs_x = TOUCH_SCREEN_X;
++	g_touch.abs_y = TOUCH_SCREEN_Y;
++	g_touch.active_mask = 0;
++	g_touch.consecutive_errors = 0;
++	printf("ANGELICAN TOUCH: FocalTech ready (%s) chip=0x%02x fw=0x%02x tick=%u sample=%u\n",
++	    source, chip_id, fw_ver, tick, sample);
++	return 0;
++}
++
++/*
++ * No-reset application probe: succeeds only if firmware is already
++ * running in PRAM (loaded by LK/Android) and register 0xa3 reads back
++ * the chip ID high byte 0x86.  Never pulses reset, so a running panel
++ * is left alone.
++ */
++static int
++ang_fts_app_probe(void)
++{
++	static const unsigned ticks[] = { 1, 2, 3, 0 };
++
++	for (unsigned s = 0; s < 2; s++) {
++		for (unsigned t = 0; t < sizeof(ticks) / sizeof(ticks[0]); t++) {
++			uint8_t chip_id = 0;
++			uint8_t fw_ver = 0;
++
++			ang_touch_spi_init(ticks[t], s);
++			if (ang_fts_read(FTS_REG_CHIP_ID, &chip_id, 1) != 0 ||
++			    chip_id != 0x86u) {
++				continue;
++			}
++			(void)ang_fts_read(FTS_REG_FW_VER, &fw_ver, 1);
++			return ang_fts_enable(ticks[t], s, chip_id, fw_ver,
++			    "firmware already in PRAM");
++		}
++	}
++	return -1;
++}
++
++/*
++ * Fetch the vendor firmware image the user embedded in the ADT.
++ * Returns NULL (and logs once) when the property is absent or invalid,
++ * so the caller can fail without resetting the panel on every retry.
++ */
++static const uint8_t *
++ang_fts_adt_firmware(uint32_t *out_length, uint32_t *out_code_length)
++{
++	static const uint8_t *cached;
++	static uint32_t cached_length;
++	static uint32_t cached_code_length;
++	static bool checked;
++	DTEntry chosen;
++	const void *value = NULL;
++	unsigned int size = 0;
++	const uint8_t *fw;
++	uint32_t code_length;
++	uint32_t code_length_n;
++
++	if (checked) {
++		*out_length = cached_length;
++		*out_code_length = cached_code_length;
++		return cached;
++	}
++	checked = true;
++	if (SecureDTLookupEntry(NULL, FTS_FW_ADT_PATH, &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, FTS_FW_ADT_PROP, &value, &size) != kSuccess ||
++	    value == NULL || size == 0) {
++		if (!g_touch.fts_fw_missing_logged) {
++			g_touch.fts_fw_missing_logged = true;
++			printf("ANGELICAN TOUCH: FocalTech firmware missing: no %s property in ADT %s; add focaltech_aa_ts_fw_helitai.bin locally, not resetting panel\n",
++			    FTS_FW_ADT_PROP, FTS_FW_ADT_PATH);
++		}
++		return NULL;
++	}
++	fw = (const uint8_t *)value;
++	if (size < FTS_FW_APP_INFO_OFF + 4u || size > FTS_FW_MAX_BYTES) {
++		printf("ANGELICAN TOUCH: FocalTech firmware in ADT has implausible size %u; ignoring\n",
++		    size);
++		return NULL;
++	}
++	code_length = ((uint32_t)fw[FTS_FW_APP_INFO_OFF] << 8) |
++	    fw[FTS_FW_APP_INFO_OFF + 1u];
++	code_length_n = ((uint32_t)fw[FTS_FW_APP_INFO_OFF + 2u] << 8) |
++	    fw[FTS_FW_APP_INFO_OFF + 3u];
++	if (code_length == 0 || code_length > size ||
++	    ((code_length + code_length_n) & 0xffffu) != 0xffffu) {
++		printf("ANGELICAN TOUCH: FocalTech firmware header invalid: codeLen=0x%04x complement=0x%04x size=%u; ignoring\n",
++		    code_length, code_length_n, size);
++		return NULL;
++	}
++	cached = fw;
++	cached_length = size;
++	cached_code_length = code_length;
++	*out_length = cached_length;
++	*out_code_length = cached_code_length;
++	printf("ANGELICAN TOUCH: FocalTech firmware from ADT: %u bytes, PRAM code %u bytes\n",
++	    cached_length, cached_code_length);
++	return cached;
++}
++
++/* Enter boot-ROM mode at the current SPI settings; read the ROM ID. */
++static int
++ang_fts_enter_boot(uint8_t *rom_idh, uint8_t *rom_idl)
++{
++	uint8_t cmd = FTS_CMD_START1;
++	uint8_t id[2] = { 0, 0 };
++
++	for (unsigned tries = 0; tries < 2; tries++) {
++		ang_fts_reset_pulse();
++		for (unsigned j = 0; j < 3; j++) {
++			if (ang_fts_write(&cmd, 1) != 0) {
++				continue;
++			}
++			ang_touch_wait_ms(12);
++			if (ang_fts_read(FTS_CMD_READ_ID, id, 2) == 0 &&
++			    id[0] == 0x86u &&
++			    (id[1] == 0x32u || id[1] == 0x42u)) {
++				*rom_idh = id[0];
++				*rom_idl = id[1];
++				return 0;
++			}
++		}
++	}
++	return -1;
++}
++
++static int
++ang_fts_download_pram(const uint8_t *fw, uint32_t code_length,
++    unsigned tick, unsigned sample)
++{
++	uint8_t pkt[1u + FTS_PRAM_CHUNK];
++	uint8_t ecc_cmd[7];
++	uint8_t tp_ecc_raw[2] = { 0, 0 };
++	uint8_t chip_id = 0;
++	uint8_t fw_ver = 0;
++	uint8_t start_cmd = FTS_CMD_START_APP;
++	uint16_t host_ecc;
++	uint16_t tp_ecc;
++	bool ecc_done = false;
++
++	printf("ANGELICAN TOUCH: FocalTech downloading firmware to PRAM (%u bytes, %u-byte chunks)\n",
++	    code_length, FTS_PRAM_CHUNK);
++	for (uint32_t off = 0; off < code_length; off += FTS_PRAM_CHUNK) {
++		uint32_t n = code_length - off;
++		uint8_t set_addr[4];
++
++		if (n > FTS_PRAM_CHUNK) {
++			n = FTS_PRAM_CHUNK;
++		}
++		set_addr[0] = FTS_CMD_SET_PRAM;
++		set_addr[1] = (uint8_t)(off >> 16);
++		set_addr[2] = (uint8_t)(off >> 8);
++		set_addr[3] = (uint8_t)off;
++		if (ang_fts_write(set_addr, sizeof(set_addr)) != 0) {
++			printf("ANGELICAN TOUCH: FocalTech set PRAM addr 0x%x failed\n",
++			    off);
++			return -1;
++		}
++		pkt[0] = FTS_CMD_WRITE_PRAM;
++		for (uint32_t i = 0; i < n; i++) {
++			pkt[1u + i] = fw[off + i];
++		}
++		if (ang_fts_write(pkt, 1u + n) != 0) {
++			printf("ANGELICAN TOUCH: FocalTech write PRAM off 0x%x len %u failed\n",
++			    off, n);
++			return -1;
++		}
++		if ((off & 0x3fffu) == 0 && off != 0) {
++			printf("ANGELICAN TOUCH: FocalTech PRAM download %u/%u bytes\n",
++			    off, code_length);
++		}
++	}
++
++	host_ecc = ang_fts_host_ecc(fw, code_length);
++	ecc_cmd[0] = FTS_CMD_ECC_CALC;
++	ecc_cmd[1] = 0;
++	ecc_cmd[2] = 0;
++	ecc_cmd[3] = 0;
++	ecc_cmd[4] = (uint8_t)(code_length >> 16);
++	ecc_cmd[5] = (uint8_t)(code_length >> 8);
++	ecc_cmd[6] = (uint8_t)code_length;
++	if (ang_fts_write(ecc_cmd, sizeof(ecc_cmd)) != 0) {
++		printf("ANGELICAN TOUCH: FocalTech ECC trigger failed\n");
++		return -1;
++	}
++	ang_touch_wait_ms(2);
++	for (unsigned i = 0; i < 100; i++) {
++		uint8_t fin = 0;
++
++		if (ang_fts_read(FTS_CMD_ECC_FINISH, &fin, 1) == 0 &&
++		    fin == FTS_ECC_OK_VAL) {
++			ecc_done = true;
++			break;
++		}
++		ang_touch_wait_ms(1);
++	}
++	if (!ecc_done) {
++		printf("ANGELICAN TOUCH: FocalTech ECC wait timeout\n");
++		return -1;
++	}
++	if (ang_fts_read(FTS_CMD_ECC_READ, tp_ecc_raw, 2) != 0) {
++		printf("ANGELICAN TOUCH: FocalTech ECC read failed\n");
++		return -1;
++	}
++	tp_ecc = (uint16_t)(((uint16_t)tp_ecc_raw[0] << 8) | tp_ecc_raw[1]);
++	if (tp_ecc != host_ecc) {
++		printf("ANGELICAN TOUCH: FocalTech ECC mismatch tp=0x%04x host=0x%04x\n",
++		    tp_ecc, host_ecc);
++		return -1;
++	}
++	printf("ANGELICAN TOUCH: FocalTech PRAM ECC ok (0x%04x), starting app\n",
++	    tp_ecc);
++
++	if (ang_fts_write(&start_cmd, 1) != 0) {
++		printf("ANGELICAN TOUCH: FocalTech START_APP failed\n");
++		return -1;
++	}
++	ang_touch_wait_ms(50);
++	if (ang_fts_read(FTS_REG_CHIP_ID, &chip_id, 1) != 0 ||
++	    chip_id != 0x86u) {
++		printf("ANGELICAN TOUCH: FocalTech app did not come up after START_APP (chip=0x%02x)\n",
++		    chip_id);
++		return -1;
++	}
++	(void)ang_fts_read(FTS_REG_FW_VER, &fw_ver, 1);
++	return ang_fts_enable(tick, sample, chip_id, fw_ver,
++	    "firmware downloaded to PRAM");
 +}
 +
 +static int
 +ang_fts_probe(void)
 +{
-+	uint8_t idh = 0;
-+	uint8_t idl = 0;
++	static const unsigned ticks[] = { 1, 2, 3, 0 };
++	const uint8_t *fw;
++	uint32_t fw_length = 0;
++	uint32_t code_length = 0;
++
++	/* Firmware may already be running; do not reset it away. */
++	if (ang_fts_app_probe() == 0) {
++		return 0;
++	}
 +
 +	/*
-+	 * FT8006S is a TDDI part: the reset line also touches the display
-+	 * side, so try talking to the already-running panel first, and
-+	 * only pulse reset if that fails.  Sweep SPI clock and sample
-+	 * phase, and re-read the ID a few times after each reset to let
-+	 * the firmware finish booting from panel flash.
++	 * Check for the ADT firmware before touching reset: without it
++	 * there is nothing to download, and resetting the panel on every
++	 * 2 s retry would only disturb the display side of the TDDI.
 +	 */
-+	for (unsigned pass = 0; pass < 2; pass++) {
-+		for (unsigned tick = 0; tick < 8; tick++) {
-+			for (unsigned sample = 0; sample < 2; sample++) {
-+				ang_touch_spi_init(tick, sample);
-+				if (pass != 0) {
-+					ang_fts_reset();
-+				}
-+				for (unsigned attempt = 0; attempt < 5; attempt++) {
-+					if (ang_fts_read(FTS_REG_CHIP_ID, &idh, 1) == 0 &&
-+					    ang_fts_read(FTS_REG_CHIP_ID2, &idl, 1) == 0) {
-+						printf("ANGELICAN TOUCH: FocalTech chip id %02x%02x tick=%u sample=%u pass=%u\n",
-+						    idh, idl, tick, sample, pass);
-+						if (idh == 0x86u &&
-+						    (idl == 0x32u || idl == 0x42u)) {
-+							g_touch.focaltech = true;
-+							g_touch.abs_x = TOUCH_SCREEN_X;
-+							g_touch.abs_y = TOUCH_SCREEN_Y;
-+							g_touch.active_mask = 0;
-+							g_touch.consecutive_errors = 0;
-+							return 0;
-+						}
-+					}
-+					ang_touch_wait_ms(50);
-+				}
++	fw = ang_fts_adt_firmware(&fw_length, &code_length);
++	if (fw == NULL) {
++		return -1;
++	}
++	if (g_touch.fts_pram_attempts >= FTS_MAX_PRAM_TRIES) {
++		if (!g_touch.fts_attempts_logged) {
++			g_touch.fts_attempts_logged = true;
++			printf("ANGELICAN TOUCH: FocalTech PRAM download failed %u times; giving up resets, app-probe only\n",
++			    g_touch.fts_pram_attempts);
++		}
++		return -1;
++	}
++	g_touch.fts_pram_attempts++;
++
++	for (unsigned s = 0; s < 2; s++) {
++		for (unsigned t = 0; t < sizeof(ticks) / sizeof(ticks[0]); t++) {
++			uint8_t rom_idh = 0;
++			uint8_t rom_idl = 0;
++
++			ang_touch_spi_init(ticks[t], s);
++			if (ang_fts_enter_boot(&rom_idh, &rom_idl) != 0) {
++				continue;
 +			}
++			printf("ANGELICAN TOUCH: FocalTech boot ROM id %02x%02x tick=%u sample=%u (attempt %u)\n",
++			    rom_idh, rom_idl, ticks[t], s,
++			    g_touch.fts_pram_attempts);
++			if (ang_fts_download_pram(fw, code_length,
++			    ticks[t], s) == 0) {
++				g_touch.fts_pram_attempts = 0;
++				g_touch.fts_attempts_logged = false;
++				return 0;
++			}
++			printf("ANGELICAN TOUCH: FocalTech PRAM download failed at tick=%u sample=%u\n",
++			    ticks[t], s);
++			return -1;
 +		}
 +	}
-+	printf("ANGELICAN TOUCH: FocalTech probe failed (id %02x%02x)\n",
-+	    idh, idl);
++	printf("ANGELICAN TOUCH: FocalTech boot ROM did not answer (no 8632/8642 id)\n");
 +	return -1;
 +}
 +
@@ -218,7 +583,7 @@
  static int
  ang_touch_controller_start(void)
  {
-@@ -905,7 +1109,7 @@
+@@ -905,7 +1467,7 @@
  		if (ang_touch_identify(id) != 0) {
  			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
  			    g_spi_cmd, g_spi_status);
@@ -227,7 +592,7 @@
  		}
  		event_base = ang_touch_pick_event_base(id);
  		g_touch.cfg = ang_touch_config_for_base(event_base);
-@@ -1007,8 +1211,9 @@
+@@ -1007,8 +1569,9 @@
  			ang_touch_wait_ms(2000);
  			continue;
  		}
@@ -239,7 +604,7 @@
  				g_touch.consecutive_errors++;
  				if (g_touch.consecutive_errors == 1 ||
  				    (g_touch.consecutive_errors % 4u) == 0) {
-@@ -1019,6 +1224,7 @@
+@@ -1019,6 +1582,7 @@
  				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
  					ang_touch_release_all();
  					g_touch.cfg = NULL;
