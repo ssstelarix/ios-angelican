@@ -8,7 +8,7 @@
  
  #include <stdbool.h>
  #include <stddef.h>
-@@ -152,6 +153,12 @@
+@@ -152,6 +153,10 @@
  	unsigned consecutive_errors;
  	bool mapped;
  	bool started;
@@ -16,12 +16,10 @@
 +	unsigned fts_tick;
 +	unsigned fts_sample;
 +	unsigned fts_pram_attempts;
-+	bool fts_fw_missing_logged;
-+	bool fts_attempts_logged;
  };
  
  static struct angelican_touch_state g_touch = {
-@@ -875,6 +882,561 @@
+@@ -875,6 +880,604 @@
  	}
  }
  
@@ -76,8 +74,18 @@
 +#define FTS_CMD_ECC_FINISH  0xceu
 +#define FTS_ECC_OK_VAL      0xa5u
 +
-+#define FTS_FW_ADT_PATH     "/chosen"
-+#define FTS_FW_ADT_PROP     "angelican-fts-firmware"
++/*
++ * Firmware delivery via ADT.  Primary location is a dedicated
++ * top-level node, mirroring /angelican-emmc (patch 0032), which is
++ * proven readable through SecureDT in this tree.  The v3 location
++ * (/chosen property) is kept as a fallback: on hardware v3 produced
++ * no FocalTech log lines at all, only the repeated Novatek failure,
++ * which points at the /chosen lookup/getprop failing in-kernel.
++ */
++#define FTS_FW_ADT_PATH          "/angelican-fts"
++#define FTS_FW_ADT_PROP          "firmware"
++#define FTS_FW_ADT_FALLBACK_PATH "/chosen"
++#define FTS_FW_ADT_FALLBACK_PROP "angelican-fts-firmware"
 +#define FTS_FW_APP_INFO_OFF 0x100u
 +#define FTS_FW_MAX_BYTES    (256u * 1024u)
 +#define FTS_PRAM_CHUNK      512u
@@ -278,44 +286,40 @@
 +}
 +
 +/*
-+ * Fetch the vendor firmware image the user embedded in the ADT.
-+ * Returns NULL (and logs once) when the property is absent or invalid,
-+ * so the caller can fail without resetting the panel on every retry.
++ * Try one ADT location for the vendor firmware image.  Always logs a
++ * diagnostic line with the raw SecureDT results, so a failed lookup
++ * is visible on every probe attempt instead of once.  Returns the
++ * firmware bytes (and fills the lengths) only when the property is
++ * present and passes the size/header validation.
 + */
 +static const uint8_t *
-+ang_fts_adt_firmware(uint32_t *out_length, uint32_t *out_code_length)
++ang_fts_adt_try(const char *path, const char *prop,
++    uint32_t *out_length, uint32_t *out_code_length)
 +{
-+	static const uint8_t *cached;
-+	static uint32_t cached_length;
-+	static uint32_t cached_code_length;
-+	static bool checked;
-+	DTEntry chosen;
++	DTEntry node = NULL;
 +	const void *value = NULL;
 +	unsigned int size = 0;
++	int lookup_result;
++	int getprop_result = -999;	/* not attempted */
 +	const uint8_t *fw;
 +	uint32_t code_length;
 +	uint32_t code_length_n;
 +
-+	if (checked) {
-+		*out_length = cached_length;
-+		*out_code_length = cached_code_length;
-+		return cached;
++	lookup_result = SecureDTLookupEntry(NULL, path, &node);
++	if (lookup_result == kSuccess) {
++		getprop_result = SecureDTGetProperty(node, prop,
++		    &value, &size);
 +	}
-+	checked = true;
-+	if (SecureDTLookupEntry(NULL, FTS_FW_ADT_PATH, &chosen) != kSuccess ||
-+	    SecureDTGetProperty(chosen, FTS_FW_ADT_PROP, &value, &size) != kSuccess ||
++	printf("ANGELICAN TOUCH: FocalTech ADT diag path=%s prop=%s lookup=%d getprop=%d size=%u value=%p\n",
++	    path, prop, lookup_result, getprop_result, size, value);
++	if (lookup_result != kSuccess || getprop_result != kSuccess ||
 +	    value == NULL || size == 0) {
-+		if (!g_touch.fts_fw_missing_logged) {
-+			g_touch.fts_fw_missing_logged = true;
-+			printf("ANGELICAN TOUCH: FocalTech firmware missing: no %s property in ADT %s; add focaltech_aa_ts_fw_helitai.bin locally, not resetting panel\n",
-+			    FTS_FW_ADT_PROP, FTS_FW_ADT_PATH);
-+		}
 +		return NULL;
 +	}
 +	fw = (const uint8_t *)value;
 +	if (size < FTS_FW_APP_INFO_OFF + 4u || size > FTS_FW_MAX_BYTES) {
-+		printf("ANGELICAN TOUCH: FocalTech firmware in ADT has implausible size %u; ignoring\n",
-+		    size);
++		printf("ANGELICAN TOUCH: FocalTech ADT diag path=%s implausible size %u; ignoring\n",
++		    path, size);
 +		return NULL;
 +	}
 +	code_length = ((uint32_t)fw[FTS_FW_APP_INFO_OFF] << 8) |
@@ -324,18 +328,59 @@
 +	    fw[FTS_FW_APP_INFO_OFF + 3u];
 +	if (code_length == 0 || code_length > size ||
 +	    ((code_length + code_length_n) & 0xffffu) != 0xffffu) {
-+		printf("ANGELICAN TOUCH: FocalTech firmware header invalid: codeLen=0x%04x complement=0x%04x size=%u; ignoring\n",
-+		    code_length, code_length_n, size);
++		printf("ANGELICAN TOUCH: FocalTech ADT diag path=%s header invalid: codeLen=0x%04x complement=0x%04x size=%u; ignoring\n",
++		    path, code_length, code_length_n, size);
 +		return NULL;
 +	}
-+	cached = fw;
-+	cached_length = size;
-+	cached_code_length = code_length;
-+	*out_length = cached_length;
-+	*out_code_length = cached_code_length;
-+	printf("ANGELICAN TOUCH: FocalTech firmware from ADT: %u bytes, PRAM code %u bytes\n",
-+	    cached_length, cached_code_length);
-+	return cached;
++	*out_length = size;
++	*out_code_length = code_length;
++	return fw;
++}
++
++/*
++ * Fetch the vendor firmware image the user embedded in the ADT.
++ * Tries the dedicated /angelican-fts node first, then the v3
++ * /chosen property as a fallback; both locations are probed (and
++ * logged) on every call.  Returns NULL when neither location holds
++ * a valid image, so the caller can fail without resetting the
++ * panel on every retry.  No caching and no log-once behaviour:
++ * every probe attempt leaves diagnostic lines in the log.
++ */
++static const uint8_t *
++ang_fts_adt_firmware(uint32_t *out_length, uint32_t *out_code_length)
++{
++	const uint8_t *primary;
++	const uint8_t *fallback;
++	uint32_t primary_length = 0;
++	uint32_t primary_code_length = 0;
++	uint32_t fallback_length = 0;
++	uint32_t fallback_code_length = 0;
++
++	primary = ang_fts_adt_try(FTS_FW_ADT_PATH, FTS_FW_ADT_PROP,
++	    &primary_length, &primary_code_length);
++	fallback = ang_fts_adt_try(FTS_FW_ADT_FALLBACK_PATH,
++	    FTS_FW_ADT_FALLBACK_PROP,
++	    &fallback_length, &fallback_code_length);
++	if (primary != NULL) {
++		*out_length = primary_length;
++		*out_code_length = primary_code_length;
++		printf("ANGELICAN TOUCH: FocalTech firmware from ADT %s: %u bytes, PRAM code %u bytes\n",
++		    FTS_FW_ADT_PATH, primary_length,
++		    primary_code_length);
++		return primary;
++	}
++	if (fallback != NULL) {
++		*out_length = fallback_length;
++		*out_code_length = fallback_code_length;
++		printf("ANGELICAN TOUCH: FocalTech firmware from ADT %s (fallback): %u bytes, PRAM code %u bytes\n",
++		    FTS_FW_ADT_FALLBACK_PATH, fallback_length,
++		    fallback_code_length);
++		return fallback;
++	}
++	printf("ANGELICAN TOUCH: FocalTech firmware missing in ADT (tried %s %s, then %s %s); add focaltech_aa_ts_fw_helitai.bin locally, not resetting panel\n",
++	    FTS_FW_ADT_PATH, FTS_FW_ADT_PROP,
++	    FTS_FW_ADT_FALLBACK_PATH, FTS_FW_ADT_FALLBACK_PROP);
++	return NULL;
 +}
 +
 +/* Enter boot-ROM mode at the current SPI settings; read the ROM ID. */
@@ -490,11 +535,8 @@
 +		return -1;
 +	}
 +	if (g_touch.fts_pram_attempts >= FTS_MAX_PRAM_TRIES) {
-+		if (!g_touch.fts_attempts_logged) {
-+			g_touch.fts_attempts_logged = true;
-+			printf("ANGELICAN TOUCH: FocalTech PRAM download failed %u times; giving up resets, app-probe only\n",
-+			    g_touch.fts_pram_attempts);
-+		}
++		printf("ANGELICAN TOUCH: FocalTech PRAM download failed %u times; giving up resets, app-probe only\n",
++		    g_touch.fts_pram_attempts);
 +		return -1;
 +	}
 +	g_touch.fts_pram_attempts++;
@@ -514,7 +556,6 @@
 +			if (ang_fts_download_pram(fw, code_length,
 +			    ticks[t], s) == 0) {
 +				g_touch.fts_pram_attempts = 0;
-+				g_touch.fts_attempts_logged = false;
 +				return 0;
 +			}
 +			printf("ANGELICAN TOUCH: FocalTech PRAM download failed at tick=%u sample=%u\n",
@@ -583,7 +624,7 @@
  static int
  ang_touch_controller_start(void)
  {
-@@ -905,7 +1467,7 @@
+@@ -905,7 +1508,7 @@
  		if (ang_touch_identify(id) != 0) {
  			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
  			    g_spi_cmd, g_spi_status);
@@ -592,7 +633,7 @@
  		}
  		event_base = ang_touch_pick_event_base(id);
  		g_touch.cfg = ang_touch_config_for_base(event_base);
-@@ -1007,8 +1569,9 @@
+@@ -1007,8 +1610,9 @@
  			ang_touch_wait_ms(2000);
  			continue;
  		}
@@ -604,7 +645,7 @@
  				g_touch.consecutive_errors++;
  				if (g_touch.consecutive_errors == 1 ||
  				    (g_touch.consecutive_errors % 4u) == 0) {
-@@ -1019,6 +1582,7 @@
+@@ -1019,6 +1623,7 @@
  				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
  					ang_touch_release_all();
  					g_touch.cfg = NULL;
