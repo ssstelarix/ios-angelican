@@ -1,6 +1,6 @@
 --- a/bsd/dev/angelican_touch.c
 +++ b/bsd/dev/angelican_touch.c
-@@ -5,6 +5,7 @@
+@@ -6,6 +6,7 @@
  #include <kern/thread.h>
  #include <kern/sched_prim.h>
  #include <machine/machine_routines.h>
@@ -8,7 +8,7 @@
  
  #include <stdbool.h>
  #include <stddef.h>
-@@ -151,6 +152,10 @@
+@@ -152,6 +153,10 @@
  	unsigned consecutive_errors;
  	bool mapped;
  	bool started;
@@ -19,7 +19,7 @@
  };
  
  static struct angelican_touch_state g_touch = {
-@@ -874,6 +879,1064 @@
+@@ -875,6 +880,970 @@
  	}
  }
  
@@ -75,13 +75,6 @@
 +#define FTS_CMD_START2      0xaau
 +#define FTS_CMD_RESET       0x07u
 +#define FTS_CMD_READ_ID     0x90u
-+#define FTS_REG_PWR_MODE    0xa5u
-+#define FTS_REG_TD_STATUS   0x02u
-+#define FTS_CMD_BOOT_CFG    0xf1u	/* F1=0x50 before 0x55 (newer drivers) */
-+#define FTS_CMD_APP2BOOT    0xfcu	/* FC=AA then FC=55: app -> boot */
-+#define FTS_CMD_APP2BOOT_ALT 0xbcu	/* BC=AA then BC=55: alternate */
-+#define FTS_BOOT_CFG_VAL    0x50u
-+#define FTS_APP2BOOT_VAL    0xaau
 +#define FTS_CMD_SET_PRAM    0xadu
 +#define FTS_CMD_WRITE_PRAM  0xaeu
 +#define FTS_CMD_START_APP   0x08u
@@ -111,8 +104,7 @@
 +#define FTS_READ_CHUNK      23u
 +#define FTS_WRITE_BUF       (4u + 3u + FTS_PRAM_CHUNK)
 +#define FTS_SPI_RETRIES     3u
-+/* v9: each try runs a 12-way boot-entry sweep, so cap at 2. */
-+#define FTS_MAX_PRAM_TRIES  2u
++#define FTS_MAX_PRAM_TRIES  5u
 +
 +static uint8_t g_fts_tx[FTS_WRITE_BUF];
 +static uint8_t g_fts_rx[FTS_WRITE_BUF];
@@ -237,9 +229,6 @@
 +		tx[3] = (uint8_t)length;
 +		g_fts_diag.spi_ret = ang_touch_spi_xfer(tx, rx, total);
 +		g_fts_last_rx_len = total;
-+		for (uint32_t i = 0; i < sizeof(g_fts_last_rx); i++) {
-+			g_fts_last_rx[i] = 0;
-+		}
 +		for (uint32_t i = 0; i < total; i++) {
 +			g_fts_last_rx[i] = rx[i];
 +		}
@@ -327,6 +316,9 @@
 +	uint8_t id_before[2], id_during[2], id_after[2];
 +	int a3_before_ret, a3_during_ret, a3_after_ret;
 +	int id_before_ret, id_during_ret, id_after_ret;
++	uint8_t state_id[2][2];	/* [0]=normal 5ms, [1]=long 50ms */
++	int state_ret[2];
++	unsigned state_tick, state_sample;
 +} g_fts_v8;
 +
 +static unsigned
@@ -370,6 +362,28 @@
 +	    (ang_touch_read(g_touch.gpio,
 +		FTS_GPIO_DOUT + 0x10u * (154u / 32u)) >> (154u % 32u)) & 1u,
 +	    ang_fts_gpio_din(154));
++}
++
++static void
++ang_fts_v8_summary(const char *when)
++{
++	printf("ANGELICAN TOUCH: FocalTech v8 summary (%s) din_high=%u din_low=%u din_input=%u int=%u/%u/%u a3=%02x/%02x/%02x a3_ret=%d/%d/%d id90=%02x%02x/%02x%02x/%02x%02x id90_ret=%d/%d/%d state_normal=%02x%02x ret=%d state_long50=%02x%02x ret=%d tick=%u sample=%u display_cycle=skipped-0065-owned\n",
++	    when, g_fts_v8.din_high, g_fts_v8.din_low,
++	    g_fts_v8.din_input, g_fts_v8.int_before,
++	    g_fts_v8.int_during, g_fts_v8.int_after,
++	    g_fts_v8.a3_before, g_fts_v8.a3_during, g_fts_v8.a3_after,
++	    g_fts_v8.a3_before_ret, g_fts_v8.a3_during_ret,
++	    g_fts_v8.a3_after_ret,
++	    g_fts_v8.id_before[0], g_fts_v8.id_before[1],
++	    g_fts_v8.id_during[0], g_fts_v8.id_during[1],
++	    g_fts_v8.id_after[0], g_fts_v8.id_after[1],
++	    g_fts_v8.id_before_ret, g_fts_v8.id_during_ret,
++	    g_fts_v8.id_after_ret,
++	    g_fts_v8.state_id[0][0], g_fts_v8.state_id[0][1],
++	    g_fts_v8.state_ret[0],
++	    g_fts_v8.state_id[1][0], g_fts_v8.state_id[1][1],
++	    g_fts_v8.state_ret[1],
++	    g_fts_v8.state_tick, g_fts_v8.state_sample);
 +}
 +
 +/* Dump the full 11-byte rx of the last 0x90 read (4+3+2+2). */
@@ -455,6 +469,7 @@
 +	    &g_fts_v8.a3_after, &g_fts_v8.a3_after_ret,
 +	    g_fts_v8.id_after, &g_fts_v8.id_after_ret);
 +	printf("ANGELICAN TOUCH: FocalTech v8 visual reset pulse done\n");
++	ang_fts_v8_summary("diag-once");
 +}
 +
 +static void
@@ -491,22 +506,41 @@
 +ang_fts_app_probe(void)
 +{
 +	static const unsigned ticks[] = { 1, 2, 3, 0 };
++	uint8_t last_a3 = 0;
++	int last_ret = -1;
 +
++	/*
++	 * v11: READ-ONLY.  Shim diag 2026-12-26 proved firmware is
++	 * alive before XNU (PRE A3=0x86, CRC ok) with VLDO28 still
++	 * off (1b32=0000), and reads fell to idle 0xa5 after the
++	 * rail was enabled / reset sequences ran.  So: no GPIO174
++	 * pulse, no VLDO28 write, no enter-boot here.  Just read
++	 * A3/9F/A6; on 0x86 go straight to report polling.
++	 */
 +	for (unsigned s = 0; s < 2; s++) {
 +		for (unsigned t = 0; t < sizeof(ticks) / sizeof(ticks[0]); t++) {
 +			uint8_t chip_id = 0;
++			uint8_t chip_id2 = 0;
 +			uint8_t fw_ver = 0;
++			int ret;
 +
 +			ang_touch_spi_init(ticks[t], s);
-+			if (ang_fts_read(FTS_REG_CHIP_ID, &chip_id, 1) != 0 ||
-+			    chip_id != 0x86u) {
++			ret = ang_fts_read(FTS_REG_CHIP_ID, &chip_id, 1);
++			last_ret = ret;
++			last_a3 = chip_id;
++			if (ret != 0 || chip_id != 0x86u) {
 +				continue;
 +			}
++			(void)ang_fts_read(FTS_REG_CHIP_ID2, &chip_id2, 1);
 +			(void)ang_fts_read(FTS_REG_FW_VER, &fw_ver, 1);
++			printf("ANGELICAN TOUCH: FocalTech v11 alive a3=0x%02x 9f=0x%02x a6=0x%02x tick=%u sample=%u (no reset, no VLDO28)\n",
++			    chip_id, chip_id2, fw_ver, ticks[t], s);
 +			return ang_fts_enable(ticks[t], s, chip_id, fw_ver,
-+			    "firmware already in PRAM");
++			    "v11 firmware already alive, untouched");
 +		}
 +	}
++	printf("ANGELICAN TOUCH: FocalTech v11 not alive a3=0x%02x ret=%d (read-only probe, nothing touched)\n",
++	    last_a3, last_ret);
 +	return -1;
 +}
 +
@@ -608,191 +642,78 @@
 +	return NULL;
 +}
 +
-+/* ---- v9 diagnostics: read app registers, wake, boot-entry sweep ---- */
-+static bool g_fts_v9_done;
-+
-+static void ang_fts_v9_dump_all(const char *tag);
-+
-+/* Read one register and log raw bytes, status and CRC verdict. */
-+static void
-+ang_fts_v9_dump_reg(const char *tag, uint8_t addr, uint8_t len)
-+{
-+	uint8_t data[FTS_READ_CHUNK];
-+	int ret;
-+
-+	if (len == 0 || len > FTS_READ_CHUNK) {
-+		return;
-+	}
-+	ret = ang_fts_read(addr, data, len);
-+	printf("ANGELICAN TOUCH: FocalTech v9 reg %s a=0x%02x len=%u ret=%d status=0x%02x crc_ok=%u raw=%02x %02x %02x %02x %02x %02x\n",
-+	    tag, addr, len, ret, g_fts_diag.status,
-+	    (g_fts_diag.crc_calc == g_fts_diag.crc_read) ? 1u : 0u,
-+	    g_fts_last_rx[7], g_fts_last_rx[8], g_fts_last_rx[9],
-+	    g_fts_last_rx[10], g_fts_last_rx[11], g_fts_last_rx[12]);
-+}
-+
-+/* Working-map registers: FW_VER, PWR_MODE, TD_STATUS, CHIP_ID2,
-+ * CHIP_ID and the first 8 bytes of the 0x01 touch report. */
-+static void
-+ang_fts_v9_dump_all(const char *tag)
-+{
-+	ang_fts_v9_dump_reg(tag, FTS_REG_FW_VER, 1);
-+	ang_fts_v9_dump_reg(tag, FTS_REG_PWR_MODE, 1);
-+	ang_fts_v9_dump_reg(tag, FTS_REG_TD_STATUS, 1);
-+	ang_fts_v9_dump_reg(tag, FTS_REG_CHIP_ID2, 1);
-+	ang_fts_v9_dump_reg(tag, FTS_REG_CHIP_ID, 1);
-+	ang_fts_v9_dump_reg(tag, FTS_TOUCH_ADDR, 8);
-+}
-+
 +/*
-+ * One-time wake attempt: dump registers, write 0xA5 = 0x00 (vendor
-+ * "host forces active mode"), wait 10 ms, dump again.  Returns 0 when
-+ * the app answers with chip ID 0x86 after the write.
-+ */
-+static int
-+ang_fts_v9_wake(void)
-+{
-+	uint8_t wr[2] = { FTS_REG_PWR_MODE, 0x00u };
-+	uint8_t chip = 0;
-+	int wret;
-+	int cret;
-+
-+	ang_touch_spi_init(1, 0);
-+	ang_fts_v9_dump_all("before-wake");
-+	wret = ang_fts_write(wr, sizeof(wr));
-+	printf("ANGELICAN TOUCH: FocalTech v9 wake write A5=00 ret=%d status=0x%02x\n",
-+	    wret, g_fts_diag.status);
-+	ang_touch_wait_ms(10);
-+	cret = ang_fts_read(FTS_REG_CHIP_ID, &chip, 1);
-+	printf("ANGELICAN TOUCH: FocalTech v9 wake result a3=0x%02x ret=%d (0x86 = app alive)\n",
-+	    chip, cret);
-+	ang_fts_v9_dump_all("after-wake");
-+	return (cret == 0 && chip == 0x86u) ? 0 : -1;
-+}
-+
-+/*
-+ * Boot-entry sweep.  Every combination starts from the chip's current
-+ * state (phase "now", no reset) or after a 5 ms reset pulse (phase
-+ * "rst"), sends one command form, waits 12 ms and reads 0x90 len 2.
-+ *   55aa     vendor: {0x55,0xAA} one write
-+ *   55       single byte 0x55 (vendor boot-ROM init)
-+ *   f1+55aa  F1=0x50 then {0x55,0xAA} (newer FocalTech drivers)
-+ *   f1+55   F1=0x50 then single 0x55
-+ *   fc-aa-55 FC=0xAA, 5 ms, FC=0x55 (app -> boot)
-+ *   bc-aa-55 BC=0xAA, 5 ms, BC=0x55 (alternate app -> boot)
-+ * First valid 0x8632/0x8642 id wins; pramboot 0x86C2/0x86E2 gets
-+ * vendor 0x07 and one more 0x90 read.
++ * Enter boot-ROM, vendor-exact form only ({0x55,0xaa} one write,
++ * 12 ms, read 0x90): v7 proved delay/command-form are not the
++ * variable.  v8 sweeps the panel state instead:
++ *   state 0 "normal": reset low 5 ms (as before)
++ *   state 1 "long50": reset low 50 ms
 + * Display power-cycle via patch 0065 is deliberately NOT done:
-+ * GPIO154 (panel bias/backlight) is owned by the framebuffer driver.
++ * GPIO154 (panel bias/backlight) is owned by the framebuffer
++ * driver behind its fLock with a DCS brightness sequence and no
++ * exported API; driving it from here would race that state and
++ * could leave the display dark.  GPIO154 level is logged
++ * read-only in the GPIO174 log instead.
++ * First 8632/8642 wins; pramboot 86c2/86e2 gets vendor 0x07 and
++ * one retry of the same state.
 + */
-+static const char *
-+ang_fts_boot_act_name(unsigned act)
-+{
-+	switch (act) {
-+	case 0: return "55aa";
-+	case 1: return "55";
-+	case 2: return "f1+55aa";
-+	case 3: return "f1+55";
-+	case 4: return "fc-aa-55";
-+	default: return "bc-aa-55";
-+	}
-+}
-+
 +static int
-+ang_fts_boot_combo(unsigned act, const char *phase, unsigned low_ms,
++ang_fts_enter_boot_state(unsigned state, unsigned low_ms,
 +    uint8_t *rom_idh, uint8_t *rom_idl)
 +{
-+	uint8_t cmd_55aa[2] = { FTS_CMD_START1, FTS_CMD_START2 };
-+	uint8_t cmd_55[1] = { FTS_CMD_START1 };
-+	uint8_t cmd_f1[2] = { FTS_CMD_BOOT_CFG, FTS_BOOT_CFG_VAL };
-+	uint8_t cmd_fc_aa[2] = { FTS_CMD_APP2BOOT, FTS_APP2BOOT_VAL };
-+	uint8_t cmd_fc_55[2] = { FTS_CMD_APP2BOOT, FTS_CMD_START1 };
-+	uint8_t cmd_bc_aa[2] = { FTS_CMD_APP2BOOT_ALT, FTS_APP2BOOT_VAL };
-+	uint8_t cmd_bc_55[2] = { FTS_CMD_APP2BOOT_ALT, FTS_CMD_START1 };
-+	uint8_t cmd_07[1] = { FTS_CMD_RESET };
-+	uint8_t id[2] = { 0, 0 };
-+	const char *name = ang_fts_boot_act_name(act);
-+	int w1 = -1;
-+	int w2 = -1;
-+	int read_ret;
++	static const char *names[] = { "normal", "long50" };
++	uint8_t start_pair[2] = { FTS_CMD_START1, FTS_CMD_START2 };
++	uint8_t reset_cmd = FTS_CMD_RESET;
 +
-+	if (low_ms != 0) {
++	for (unsigned pass = 0; pass < 2; pass++) {
++		uint8_t id[2] = { 0, 0 };
++		int write_ret;
++		int read_ret;
++
 +		ang_fts_reset_pulse(low_ms);
 +		ang_touch_wait_ms(12);
-+	}
-+	ang_fts_diag_set(name);
-+	switch (act) {
-+	case 0:
-+		w1 = ang_fts_write(cmd_55aa, sizeof(cmd_55aa));
-+		break;
-+	case 1:
-+		w1 = ang_fts_write(cmd_55, sizeof(cmd_55));
-+		break;
-+	case 2:
-+		w1 = ang_fts_write(cmd_f1, sizeof(cmd_f1));
-+		if (w1 == 0) {
-+			w2 = ang_fts_write(cmd_55aa, sizeof(cmd_55aa));
-+		}
-+		break;
-+	case 3:
-+		w1 = ang_fts_write(cmd_f1, sizeof(cmd_f1));
-+		if (w1 == 0) {
-+			w2 = ang_fts_write(cmd_55, sizeof(cmd_55));
-+		}
-+		break;
-+	case 4:
-+		w1 = ang_fts_write(cmd_fc_aa, sizeof(cmd_fc_aa));
-+		ang_touch_wait_ms(5);
-+		if (w1 == 0) {
-+			w2 = ang_fts_write(cmd_fc_55, sizeof(cmd_fc_55));
-+		}
-+		break;
-+	default:
-+		w1 = ang_fts_write(cmd_bc_aa, sizeof(cmd_bc_aa));
-+		ang_touch_wait_ms(5);
-+		if (w1 == 0) {
-+			w2 = ang_fts_write(cmd_bc_55, sizeof(cmd_bc_55));
-+		}
-+		break;
-+	}
-+	ang_touch_wait_ms(12);
-+	read_ret = ang_fts_read(FTS_CMD_READ_ID, id, 2);
-+	if (read_ret != 0) {
-+		id[0] = g_fts_diag.raw0;
-+		id[1] = g_fts_diag.raw1;
-+	}
-+	g_fts_diag.idh = id[0];
-+	g_fts_diag.idl = id[1];
-+	printf("ANGELICAN TOUCH: FocalTech v9 boot phase=%s cmd=%s w1=%d w2=%d ret=%d bootid=%02x%02x status=0x%02x crc_ok=%u\n",
-+	    phase, name, w1, w2, read_ret, id[0], id[1],
-+	    g_fts_diag.status,
-+	    (g_fts_diag.crc_calc == g_fts_diag.crc_read) ? 1u : 0u);
-+	if (read_ret != 0 && id[0] == 0x86u &&
-+	    (id[1] == 0x32u || id[1] == 0x42u)) {
-+		printf("ANGELICAN TOUCH: FocalTech v9 boot raw id %02x%02x but CRC bad\n",
-+		    id[0], id[1]);
-+	}
-+	if (read_ret == 0 && id[0] == 0x86u &&
-+	    (id[1] == 0xc2u || id[1] == 0xe2u)) {
-+		ang_fts_diag_set("pramboot-reset-07");
-+		(void)ang_fts_write(cmd_07, sizeof(cmd_07));
-+		ang_touch_wait_ms(10);
++		ang_fts_diag_set("enter-boot-write-55");
++		write_ret = ang_fts_write(start_pair, sizeof(start_pair));
++		ang_touch_wait_ms(12);
++		ang_fts_diag_set("enter-boot-read-90");
 +		read_ret = ang_fts_read(FTS_CMD_READ_ID, id, 2);
 +		if (read_ret != 0) {
 +			id[0] = g_fts_diag.raw0;
 +			id[1] = g_fts_diag.raw1;
 +		}
-+		printf("ANGELICAN TOUCH: FocalTech v9 boot phase=%s cmd=%s pramboot-07 ret=%d bootid=%02x%02x status=0x%02x\n",
-+		    phase, name, read_ret, id[0], id[1],
-+		    g_fts_diag.status);
-+	}
-+	if (read_ret == 0 && id[0] == 0x86u &&
-+	    (id[1] == 0x32u || id[1] == 0x42u)) {
-+		printf("ANGELICAN TOUCH: FocalTech enter-boot WINNER phase=%s cmd=%s bootid=%02x%02x\n",
-+		    phase, name, id[0], id[1]);
-+		*rom_idh = id[0];
-+		*rom_idl = id[1];
-+		return 0;
++		g_fts_diag.idh = id[0];
++		g_fts_diag.idl = id[1];
++		g_fts_v8.state_id[state][0] = id[0];
++		g_fts_v8.state_id[state][1] = id[1];
++		g_fts_v8.state_ret[state] = read_ret;
++		printf("ANGELICAN TOUCH: FocalTech v8 enter-boot state=%s pass=%u write_ret=%d read_ret=%d bootid=%02x%02x status=0x%02x crc_ok=%u din174=%u int_din=%u\n",
++		    names[state], pass, write_ret, read_ret,
++		    id[0], id[1], g_fts_diag.status,
++		    (g_fts_diag.crc_calc == g_fts_diag.crc_read) ? 1u : 0u,
++		    ang_fts_gpio_din(FTS_RESET_GPIO),
++		    ang_fts_gpio_din(0));
++		if (pass == 0) {
++			ang_fts_v8_dump_rx(names[state]);
++		}
++		if (read_ret != 0) {
++			return -1;
++		}
++		if (id[0] == 0x86u &&
++		    (id[1] == 0x32u || id[1] == 0x42u)) {
++			printf("ANGELICAN TOUCH: FocalTech enter-boot WINNER state=%s bootid=%02x%02x\n",
++			    names[state], id[0], id[1]);
++			*rom_idh = id[0];
++			*rom_idl = id[1];
++			return 0;
++		}
++		if (id[0] == 0x86u &&
++		    (id[1] == 0xc2u || id[1] == 0xe2u) && pass == 0) {
++			ang_fts_diag_set("pramboot-reset-07");
++			(void)ang_fts_write(&reset_cmd, 1);
++			ang_touch_wait_ms(10);
++			continue;
++		}
++		return -1;
 +	}
 +	return -1;
 +}
@@ -800,25 +721,13 @@
 +static int
 +ang_fts_enter_boot(uint8_t *rom_idh, uint8_t *rom_idl)
 +{
-+	/* Without reset: app-to-boot commands first, then boot init. */
-+	static const unsigned acts_now[] = { 4, 5, 2, 0, 1, 3 };
-+	/* After a 5 ms reset pulse: vendor boot init first. */
-+	static const unsigned acts_rst[] = { 0, 1, 2, 3, 4, 5 };
-+
 +	ang_fts_v8_diag_once();
-+	for (unsigned phase = 0; phase < 2; phase++) {
-+		const unsigned *acts = (phase == 0) ? acts_now : acts_rst;
-+		const char *pname = (phase == 0) ? "now" : "rst";
-+		unsigned low_ms = (phase == 0) ? 0u : 5u;
-+
-+		for (unsigned i = 0; i < 6; i++) {
-+			if (ang_fts_boot_combo(acts[i], pname, low_ms,
-+			    rom_idh, rom_idl) == 0) {
-+				return 0;
-+			}
-+		}
++	if (ang_fts_enter_boot_state(0, 5, rom_idh, rom_idl) == 0) {
++		return 0;
 +	}
-+	printf("ANGELICAN TOUCH: FocalTech v9 sweep done: no boot id in 12 combinations\n");
++	if (ang_fts_enter_boot_state(1, 50, rom_idh, rom_idl) == 0) {
++		return 0;
++	}
 +	return -1;
 +}
 +
@@ -939,7 +848,6 @@
 +		return -1;
 +	}
 +	(void)ang_fts_read(FTS_REG_FW_VER, &fw_ver, 1);
-+	ang_fts_v9_dump_all("after-start-app");
 +	return ang_fts_enable(tick, sample, chip_id, fw_ver,
 +	    "firmware downloaded to PRAM");
 +}
@@ -955,12 +863,6 @@
 +	/* Firmware may already be running; do not reset it away. */
 +	if (ang_fts_app_probe() == 0) {
 +		return 0;
-+	}
-+	if (!g_fts_v9_done) {
-+		g_fts_v9_done = true;
-+		if (ang_fts_v9_wake() == 0 && ang_fts_app_probe() == 0) {
-+			return 0;
-+		}
 +	}
 +
 +	/*
@@ -978,6 +880,7 @@
 +		printf("ANGELICAN TOUCH: FocalTech PRAM download failed %u times; giving up resets, app-probe only\n",
 +		    g_touch.fts_pram_attempts);
 +		ang_fts_diag_print("retry-after-cap");
++		ang_fts_v8_summary("retry-after-cap");
 +		return -1;
 +	}
 +	g_touch.fts_pram_attempts++;
@@ -991,6 +894,8 @@
 +			ang_touch_spi_init(ticks[t], s);
 +			g_fts_diag.tick = ticks[t];
 +			g_fts_diag.sample = s;
++			g_fts_v8.state_tick = ticks[t];
++			g_fts_v8.state_sample = s;
 +			if (ang_fts_enter_boot(&rom_idh, &rom_idl) != 0) {
 +				continue;
 +			}
@@ -1010,6 +915,7 @@
 +	}
 +	printf("ANGELICAN TOUCH: FocalTech boot ROM did not answer (no 8632/8642 id)\n");
 +	ang_fts_diag_print("attempt-failed");
++	ang_fts_v8_summary("attempt-failed");
 +	return -1;
 +}
 +
@@ -1084,7 +990,28 @@
  static int
  ang_touch_controller_start(void)
  {
-@@ -904,7 +1967,7 @@
+@@ -891,6 +1860,20 @@
+ 	ang_touch_spi_init(0, 0);
+ 	g_touch.page = 0xffffffffu;
+ 
++	/*
++	 * v11: FocalTech read-only probe FIRST, before any Novatek
++	 * SPI traffic.  ang_touch_identify() writes Novatek engine/
++	 * bootloader reset commands over the same SPI bus; on this
++	 * FocalTech panel that (like reset/VLDO28 toggling) can kill
++	 * the firmware LK left running.  If A3 != 0x86 nothing has
++	 * been touched, so the Novatek path below is still safe, and
++	 * only after it also fails do we fall back to the old
++	 * enter-boot/PRAM download in ang_fts_probe().
++	 */
++	if (ang_fts_app_probe() == 0) {
++		return 0;
++	}
++
+ 	if (ang_touch_read_abs(0x21c00u + EVT_RESET_DONE, &state_21c, 1) == 0 &&
+ 	    state_21c >= ST_INIT && state_21c <= ST_MAX) {
+ 		g_touch.cfg = &g_cfg_36672a;
+@@ -905,7 +1888,7 @@
  		if (ang_touch_identify(id) != 0) {
  			printf("ANGELICAN TOUCH: no supported Novatek controller (spi=%#x status=%#x)\n",
  			    g_spi_cmd, g_spi_status);
@@ -1093,7 +1020,7 @@
  		}
  		event_base = ang_touch_pick_event_base(id);
  		g_touch.cfg = ang_touch_config_for_base(event_base);
-@@ -1006,8 +2069,9 @@
+@@ -1007,8 +1990,9 @@
  			ang_touch_wait_ms(2000);
  			continue;
  		}
@@ -1105,7 +1032,7 @@
  				g_touch.consecutive_errors++;
  				if (g_touch.consecutive_errors == 1 ||
  				    (g_touch.consecutive_errors % 4u) == 0) {
-@@ -1018,6 +2082,7 @@
+@@ -1019,6 +2003,7 @@
  				if (g_touch.consecutive_errors >= TOUCH_MAX_ERRORS) {
  					ang_touch_release_all();
  					g_touch.cfg = NULL;
