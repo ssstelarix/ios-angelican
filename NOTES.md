@@ -2,7 +2,14 @@
 
 ## ACTIVE PROJECT: ios-angelican (Redmi 9C / MT6765) - 2026-12-26 12:02 WIB
 
-### >>> LATEST: 2026-12-26 (current) - v17diag: power cycle VLDO28 restores boot ID 86 32 <<<
+### >>> LATEST: 2026-12-26 (current) - v18: XNU kernel built (CI success), payload + shim rebuilt <<<
+- CI run `51907263598` (xnu-intel) completed `success`, head_sha `1d2f4cb5`, commit adds VLDO28 power cycle (off 500 ms / on 500 ms) before reset+0x55 in `ang_fts_enter_boot_state()`.
+- Artifact `xnu-kernel` (id `17898633806`) downloaded by user as `~/Downloads/xnu-kernel (4).zip` (61,897,029 bytes, zip sha256 `5d4126be8533b4a21bc0b8a43de810d7ad2e8d68d31fbed5e13dc514bee75da7`); kernel `kernel.development.angelican` sha256 `88f8cd68870ec868ef6904162a60b9566d8fff0b4f05454a795b811e997077e3` (17,254,624 bytes), matches SHA256SUMS.
+- Payload rebuilt: `out/angelican.payload` 16,756,880 bytes sha256 `87558ac5558ebc953dbff1569a8945811f2b575d6c376751bf5bafc178681066`, cmdline `serial=1 debug=0xc keepsyms=1 cpus=4 rd=emmcroot0 emmcroot=userdata rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 -enable_kprintf_spam wdt=-1 wdt_test=no_user_checkin angelicankpd=1 angelicanfb_noconsole=1`, ADT `out/angelican-fts.adt` (FocalTech firmware embedded).
+- Shim rebuilt: `shim/out/shim-boot.img` 16,910,336 bytes sha256 `297edad539e8f4fec623c716c5f5c67fdd30d088898c515e3d5a2eb9469026a2`; old v17diag shim saved as `shim/out/shim-boot-v17diag.img` (sha256 `0a60719b...94c3`), old payload saved as `out/angelican-v9.payload`.
+- Next: user must approve `fastboot flash boot shim/out/shim-boot.img` (and reboot) to test kernel VLDO28 power cycle on hardware. Do NOT flash without explicit permission.
+
+
 - v17diag result: full power cycle (VLDO28 off 500ms -> on 500ms) + reset + 0x55
   returns boot ID `86 32` with valid CRC (st=03 romboot mode). E1 (3 retries) and E2
   (power cycle without reset) both return `86 32 35 3A` crc=1. This is the first
