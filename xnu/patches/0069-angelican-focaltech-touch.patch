@@ -479,6 +479,37 @@
 +	ang_touch_wait_ms(low_ms);
 +	ang_touch_gpio_output(FTS_RESET_GPIO, 1);
 +}
+
++/*
++ * Write one 16-bit PMIC register through WACS2 (MT6357 VLDO28).
++ * Mirrors the shim's pwrap_write.  Address is a byte address.
++ */
++static bool
++ang_fts_pmic_write16(uint16_t address, uint16_t value)
++{
++	uint32_t command;
++
++	if (!g_pwrap) {
++		return false;
++	}
++	for (unsigned i = 0; i < PWRAP_TIMEOUT; i++) {
++		if (pwrap_fsm_state() == PWRAP_FSM_IDLE) {
++			break;
++		}
++	}
++	if (pwrap_fsm_state() != PWRAP_FSM_IDLE) {
++		return false;
++	}
++	command = (1U << 31) | ((uint32_t)(address >> 1) << 16) | value;
++	pwrap_write32(PWRAP_WACS2_CMD, command);
++	for (unsigned i = 0; i < PWRAP_TIMEOUT; i++) {
++		if (pwrap_fsm_state() == PWRAP_FSM_IDLE) {
++			return true;
++		}
++	}
++	return false;
++}
+
 +
 +static int
 +ang_fts_enable(unsigned tick, unsigned sample, uint8_t chip_id,
@@ -670,6 +701,13 @@
 +		int write_ret;
 +		int read_ret;
 +
++		/* Power-cycle VLDO28 to unstuck the chip (shim diag v17). */
++		if (g_pwrap) {
++			(void)ang_fts_pmic_write16(0x1b32u, 0x0000u);
++			ang_touch_wait_ms(500);
++			(void)ang_fts_pmic_write16(0x1b32u, 0x0001u);
++			ang_touch_wait_ms(500);
++		}
 +		ang_fts_reset_pulse(low_ms);
 +		ang_touch_wait_ms(12);
 +		ang_fts_diag_set("enter-boot-write-55");

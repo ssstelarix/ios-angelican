@@ -1,5 +1,283 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## ACTIVE PROJECT: ios-angelican (Redmi 9C / MT6765) - 2026-12-26 12:02 WIB
+
+### >>> LATEST: 2026-12-26 (current) - v17diag: power cycle VLDO28 restores boot ID 86 32 <<<
+- v17diag result: full power cycle (VLDO28 off 500ms -> on 500ms) + reset + 0x55
+  returns boot ID `86 32` with valid CRC (st=03 romboot mode). E1 (3 retries) and E2
+  (power cycle without reset) both return `86 32 35 3A` crc=1. This is the first
+  successful boot ID read. Root cause: chip was stuck because VLDO28 rail state
+  did not match reset; a full power cycle of the rail is required before 0x55.
+- Shim results before (for reference): v10-v16 all returned A5 for every read;
+  reset GPIO174 alone (any polarity, any timing) did not reset the chip; enabling
+  VLDO28 without power cycle did not help.
+- Next: modify XNU patch 0069 to power-cycle VLDO28 (PWRAP write 0x1B32: 0 then 1,
+  500ms each) before reset+0x55 in enter-boot. PWRAP infrastructure already exists
+  in patch 0061 (ANGELICAN_PWRAP_PA 0x1000D000). Show patch to user, get explicit
+  push permission (triggers xnu-intel CI), verify artifact, rebuild payload.
+
+### >>> LATEST: 2026-12-26 (current) - v12diag screen captured; v13diag built (not flashed) <<<
+- v12diag screen lines: DIR0/DIRF identical `033DDCC33CC00000` (log_gpio_dir prints bytes, not a clean 32-bit hex; treat as inconclusive); DRN A3a=86, DRN A3b=32 (chip ID before any reset); FIX A3a/b=A5 (after pad-dir writes + SPI re-init); W55 st=01 ret=0 but B55 90 spi ret=-1; W55AA st=01 ret=0 then A55 90=A5; R60 90 spi ret=-1; R200 90=A5, R200 A3=A5.
+- New facts: pad-direction writes to bank 0 may be ineffective/already set; reset+0x55 now makes the next 0x90 transfer time out (intermittent: 60 ms timeout, 200 ms success), so reset low 5 ms / timing is suspect. Re-test with vendor 1 ms reset low + SPI re-init, MSB vs LSB bit order, retries.
+- v13diag built locally commit `e164f4e`: shim/out/shim-boot.img 16,945,152 B sha256 `44f601fb3b562f0f85bb50ab1c3aff0db620114460861beab663cf5b54f4bcc8`; old v12diag saved as shim/out/shim-boot-v12diag.img sha256 `0c2005c6...608f6`. NOT flashed; waiting for user permission.
+
+### >>> LATEST: 2026-12-26 12:02 WIB - v11diag screen analyzed; v12diag built (not flashed) <<<
+- v11diag photo `.cloud-attachments/09af5180...webp` exact lines:
+  PRE A3a st=01 crc=1 rx=86 B9 EE; PRE A3b st=01 crc=1 rx=32 16 1D;
+  PRE A3c st=01 crc=1 rx=A5 20 FD (all BEFORE any VLDO28 write);
+  PRE 9F/PRE A5 rx=A5 20 FD; PRE 90 crc=0 rx=A5 20 FD E5;
+  LDO28 1b32=0000 1c24=0100 18bc=0000; LDO28+ 1b32=0001 1c24=0100
+  18bc=0000; VDD A3a A5; VDD A3b spi ret=-1; WFCAA st st=01 ret=0;
+  WFC55 st st=01 ret=0; ALT 90 spi ret=-1; W55AA st st=01 ret=0;
+  R55AA90 crc=0 rx=A5 20 FD E5; R55AA A3/R55AA D0 A5; OFF 1b32=0000
+  (twice); OFF A3a/OFF A3b A5.
+- Corrected conclusion: VLDO28 is irrelevant; A5 state exists before any
+  PMIC write, LDO off/on does not change it. 86 then 32 are each complete
+  valid 1-byte packets from the same address A3 before A5, so likely stale
+  RX FIFO bytes left by bootloader or first live answer in app mode, not
+  proof of chip state change. Writes return status 0x01 (accepted framing)
+  but have no effect.
+- New hypothesis: shim (and XNU patch) set GPIO21-24 pinmux to SPI3 func1
+  but never set GPIO_DIR, while LK borag explicitly sets MO/CLK/CS output
+  and MI input. If MOSI pad does not drive, chip sees invalid commands and
+  may answer fixed error packet A5 (CRC valid). Also v12 increases SPI poll
+  timeout to 200000 to avoid false ret=-1.
+- v12diag built locally (only shim/touchdiag.c): flushes RX FIFO then reads
+  A3 twice (DRN A3a/b), logs GPIO_DIR reg (DIR0), sets dirs 21 in / 22,23,24
+  out plus DOUT, logs DIRF, reads FIX A3a/b, then standard reset+bare 0x55
+  +0x90 (B55), reset+55AA+0x90 (A55), and long waits 60 ms / 200 ms
+  (R60 90, R200 90, R200 A3). New shim/out/shim-boot.img 16,945,152 B sha256
+  `0c2005c6ca9dc2b3dbf72b5955439a6e53715dff05cff33529555283f23608f6`;
+  old v11diag saved as shim/out/shim-boot-v11diag.img sha256
+  `0c1008d1...7fbb`. NOT flashed: ask user before `fastboot flash boot`.
+
+### >>> LATEST: 2026-12-26 11:21 WIB - v11diag flashed OKAY, rebooted <<<
+- `fastboot flash boot shim/out/shim-boot.img` v11diag: Sending OKAY 0.374s,
+  Writing 'boot' OKAY 0.237s; `fastboot reboot` OKAY. Waiting for user photo.
+
+### >>> LATEST: 2026-12-26 11:08 WIB - v10diag screen captured; v11diag built <<<
+- v10diag TOUCH screen (photo IMG_20261226_104351.jpg), exact lines:
+  PRE A3 st=01 crc=1 rx=86 B9 EE; PRE 90 st=01 crc=0 rx=32 16 1D E5;
+  LDO28 1b32=0000 1c24=0100 18bc=0000; LDO28+ 1b32=0001 1c24=0100
+  18bc=0000; VDD A3 st=01 crc=1 rx=A5 20 FD; VDD 90 st=01 crc=0
+  rx=A5 20 FD E5; R55 90 crc=0 rx=A5 20 FD E5; R55 A3 crc=1 rx=A5 20
+  FD; R55AA90 crc=0 rx=A5 20 FD E5; T96t0A3/T96t1A3/T31t1A3/T13s1A3/
+  WAKE A3 all st=01 crc=1 rx=A5 20 FD.
+- Facts: CRC-Kermit(0x86)=EEB9 (wire B9 EE), CRC(0x32)=1D16 (wire 16 1D),
+  CRC(0xA5)=FD20 (wire 20 FD). So PRE A3 is valid 1-byte data 0x86;
+  PRE 90 has valid 1-byte packet 0x32 + extra E5 (crc=0 only because len2
+  was checked over 2 bytes). Before power-enable the chip answered chip ID
+  0x86 / 0x32 with status 0x01. After writing VLDO28 enable (1b32 bit0=1)
+  EVERY read returned valid 1-byte packet data 0xA5 + E5, unchanged by
+  reset+0x55, reset+{55,AA}, all SPI timings, or wake write. Thus enabling
+  VLDO28 is what changed chip behavior, not a missing rail. Not yet known
+  if PRE was real app firmware powered by another rail or stale SPI FIFO.
+- v11diag built locally (only shim/touchdiag.c changed, build OK, 17 C
+  files): repeats PRE reads (A3 x3, 9F, A5, 90), logs write status for
+  FC=AA / FC=55 and {55,AA}, reads 0xD0 after boot entry, then clears
+  VLDO28 bit0 and reads A3 twice. New shim/out/shim-boot.img 16,945,152 B
+  sha256 `0c1008d1e0e2d3ee9c48c6460148f1bb3c582fed779f5be240ffc02d02a87fbb`;
+  old v10diag saved as shim/out/shim-boot-v10diag.img sha256 `4fcb8556...e61`.
+  NOT flashed yet; ask user before fastboot flash boot.
+
+### >>> LATEST: 2026-12-26 10:47 WIB - re-flashed v10diag shim OKAY, rebooting <<<
+- `fastboot getvar current-slot` -> FAILED remote 'GetVar Variable Not found'
+  (A-only device, no slot). `fastboot flash boot shim/out/shim-boot.img` ->
+  Sending OKAY 0.373s, Writing 'boot' OKAY 0.237s, Finished 1.520s.
+  `fastboot reboot` -> OKAY. Waiting for user photo/video of TOUCH screen.
+
+### >>> LATEST: 2026-12-26 10:40 WIB - user videos show OLD shim, no TOUCH screen <<<
+- User sent 2 videos after `fastboot flash boot shim/out/shim-boot.img` +
+  reboot, said recorded from Redmi logo. Frame-by-frame check of
+  ~/Downloads/dbd1d343...mp4 (1280x720, 20 fps, 57.1 s): frame n=0 already
+  shows `SHIM EL1 ENTERED` / `WDT Initializing watchdog...` / `SHIM
+  Initialization complete.` / DTB dump, no `TOUCH` lines; by frame n=5
+  (0.25 s) screen shows `XNU Calling XNU boot`. Video has no 20 s pause.
+  New shim binary verified: shim.elf minimal_el1_main calls touch_diag at
+  0x5fb0, Image strings contain `shim diag v10diag`, `PRE A3`; the 20 s
+  delay would make boot ~77 s. Conclusion (observed): phone booted the OLD
+  v9 shim, so flash did not take effect or wrong image/partition/slot.
+  Next: get user's fastboot flash output + `fastboot getvar current-slot`,
+  re-flash, record from before reboot (expect TOUCH screen 20 s).
+
+### >>> LATEST: shim v10diag built, waiting for user flash + screen photo <<<
+- Other-AI dtbo note (dtbo-parse.md) checked: agrees on pin map (GPIO45
+  LCM reset, 174 TP reset, 168/173 LCD bias, 154 backlight, 178 ldo18;
+  atag,videolfb-lcmname = nt35695B_fhd_dsi_cmd_auo_rt5081_drv, looks like
+  an LK placeholder for a 720x1600 panel). Its proposed next step (pulse
+  GPIO45 LCM reset) is RISKY and not supported by evidence: GPIO45 resets
+  the display, not touch; display staying on during GPIO174 pulses is
+  expected because 174 is TP_EXT_RSTN. Note ignores VLDO28.
+- Shim diag built locally (no CI) commit `20f753f`: files shim/touchdiag.c,
+  touchdiag.h, loader.c call, power.c/.h pmic wrappers; NOTES updated.
+  shim/out/shim-boot.img 16,945,152 B sha256
+  `4fcb85561de520b1f1815126a7fc3ecb735472c6e007865a31ba21ad6f5d8e61`,
+  ramdisk matches out/angelican.payload (v9). Old shim kept as
+  shim/out/shim-boot-v9.img sha256 `f112b4ab...c925`. Local build clean
+  (only pre-existing warnings). NOT flashed yet: waiting for user.
+  Screen labels: PRE A3/PRE 90, LDO28, LDO28+, VDD A3/VDD 90, R55 90,
+  R55 A3, R55AA90, T96t0A3/T96t1A3/T31t1A3/T13s1A3, WAKE A3; holds 20 s
+  then boots XNU v9. Flash command:
+  `~/Downloads/platform-tools/fastboot flash boot shim/out/shim-boot.img`.
+
+### >>> LATEST: v9 booted, analysis done, next = shim diagnostic (no CI) <<<
+- v9 hardware log (full, from user): reg dumps before/after wake all `ret=0
+  status=0x01 crc_ok=1 raw=a5 20 fd 00 00 00` for a=0xa6/0xa5/0x02/0x9f/
+  0xa3 len=1; a=0x01 len=8 `ret=-1 crc_ok=0 raw=a5 20 fd 65 ff ff`;
+  `wake write A5=00 ret=0 status=0x01`; after-wake identical. All 12 sweep
+  combos `bootid=a520 status=0x01 crc_ok=0`; `PRAM download failed 2 times`.
+- Facts (verified by calculation): Kermit CRC (init 0xFFFF, poly 0x8408)
+  over single byte 0xA5 = 0xFD20 -> bytes `20 fd`. So the chip answers EVERY
+  read (any address, any LEN) with a complete valid 1-byte packet data
+  0xA5 + CRC 20 fd; trailing bytes (e5 for len2, 65 ff ff for len8) are
+  outside the packet. CRC over a5 20 is fd00, not fd e5 -> not a 2-byte
+  packet. Earlier NOTES wording "a520 valid CRC" was wrong.
+- Datasheet FT8006S-AN v0.5 (scribd 629870043): header CMD/WRCL/LENH/LENL,
+  3 dummy, data, CRC; STATUS at rx[3]: bit7 busy, bit5 sleep, bit1-0 appid
+  01=app, 11=romboot. Our 0x01 = app mode, not busy, not asleep. SPI mode 0,
+  SCL max 12 MHz, TLS1/TLS2 >=50 ns, TLH (CS high) >=30 us. Reset low
+  >=150 us (tRESW), reset complete 5 ms. Sleep only wake by RESET; monitor
+  mode wake by writing 0x00 to 0xA5. BOOT_DEVICE=1 = SPI flashless.
+- Vendor driver MiCode dandelion-q-oss ft8006s_spi (FT8006S_AA,
+  FTS_CHIP_IDC true): framing IDENTICAL to our ang_fts_read/ang_fts_write
+  (verified line by line: read 4 hdr + 3 dummy + data + 2 CRC, write data
+  no CRC, bare command = 4-byte header LEN=0). Chip map type 0x19 =
+  {chip 86 32, rom 86 32, pramboot 86 C2}; 8632 upgrade setting
+  {eccok 0xA5, upgsts_boot 0x01, delay_init 12}. Probe (incell, no reset
+  before): reset low5/high, msleep 12, write {55,AA}, msleep 12, read 0x90
+  len1 cmd -> 2 data bytes = 86 32. SW boot entry: reset, 12 ms, write
+  single 0x55, 12 ms, read 0x90. FTS_POWER_SOURCE_CUST_EN=0 (no regulator in
+  driver); DT touch node has no vdd-supply.
+- Reference LK for Motorola borag MT6765 FT8006S-AN (PuszekReksio/CosmicLK
+  platform/common/touch/tpd_focaltech_spi.c): power = pmic
+  PMIC_RG_LDO_VLDO28_EN_0=1 then wait 5 ms (comment: stock DT marks vldo28
+  regulator-default-on, LK has no regulator framework). Same SPI protocol
+  and reset GPIO174/IRQ GPIO0. LK mt6768 mt_spi.c timing: SPI_HZ=109 MHz,
+  sck_ticks=ceil(ceil(109M/speed)/2), cs_ticks=2*sck_ticks -> CFG0 hold/setup
+  and CFG1 idle = cs_ticks-1, CFG2 sck_high/low = sck_ticks-1, tick_delay 0,
+  MSB-first. 4 MHz => CFG2=13|13<<16, CFG0=27|27<<16, CFG1=27; 9.6 MHz =>
+  CFG2=5|5<<16, CFG0=11|11<<16, CFG1=11. Our driver: CFG0=0x20|0x20<<16,
+  CFG2=31|31<<16, CFG1=tick<<29|0x20, tick=1 sample=0 (~1.7 MHz), still
+  within datasheet limits.
+- DTBO /home/albertastra/Downloads/dtbo.img (147888 B, FDT at 64): touch@0
+  is child of spi3 (fixup /__fixups__ spi3 -> /fragment@27:target);
+  compatible focaltech,fts+novatek+himax+ilitek+chipone+omnivision; reg 0;
+  spi-max-frequency 0x927c00 (9.6 MHz); focaltech,reset-gpio=<pio 174 flag1>;
+  focaltech,irq-gpio=<pio 0 flag2>; interrupts=<13 2> (leftover);
+  max-touch 10; coords 0 0 0x2d0 0x640; no vdd/vtouch supply property.
+  Pinctrl: GPIO21=SPI3_MI, GPIO22=SPI3_CSB, GPIO23=SPI3_MO, GPIO24=SPI3_CLK
+  all func 1 (mt6765-pinfunc.h); spi_cs_out0/1 = GPIO22 func 0/1. Base DTB
+  /pwrap@1000d000/main_pmic/mt6357regulator/ldo_vldo28: name vldo28,
+  min 2.8 V, max 3.0 V, ramp delay 0x108; NO regulator-boot-on/always-on.
+  /spi@11013000 compatible mediatek,mt6765-spi, pad-select 0, clocks
+  parent 0x26/0xb, sel 0x26/0x6b, spi 0x25/0x38.
+- shim/power.c already has working MT6357 PWRAP read/write (power_reboot_
+  fastboot/power_off use it; static pwrap_read/pwrap_write). MT6357 VLDO28:
+  enable bit0 of reg 0x1B32 (MT6357_LDO_VLDO28_CON0_0), vosel mask 0x300 at
+  0x1C24 (MT6357_VLDO28_ANA_CON0), MT6357_LDO_TOP_CLK_VLDO28_CON0=0x18BC
+  (Linux mt6357-regulator.c + include/linux/mfd/mt6357/registers.h).
+- Hypotheses (unproven): (1) VLDO28/VDD_TP off because nothing enables it on
+  iOS (display rails come from ABL); chip then may only give a minimal
+  CRC-valid a5 answer; (2) SPI timing (ours slower/tick=1 vs LK/vendor);
+  (3) chip in odd boot state, reset/wake not effective. Not explained yet:
+  status=01 (app) yet all reads a5.
+- PLAN v10 (no CI kernel build): add shim diagnostic called from
+  minimal_el1_main after watchdog_init: print PMIC VLDO28 regs; read touch
+  0xA3/0x90 with LK timing (CFG2=13/CFG0=27/CFG1=27, tick 0); enable
+  VLDO28, wait 20 ms, print regs; touch reset 5 ms + 0x55 + 12 ms + read
+  0x90; sweep CFG2/tick/sample; show on ABL screen ~20 s (watchdog
+  serviced) then continue XNU boot (v9 diag still runs). Local shim build
+  only; ASK USER before `fastboot flash boot`; save old shim as
+  shim/out/shim-boot-v9.img first.
+- Note: temporary `/tmp/ghcli` was removed (tmp cleaned); GitHub API works
+  without auth for public runs. `.git/config` has gh credential helper from
+  `gh auth setup-git`. /tmp files (vendor, LK, sign) are re-fetched as needed.
+
+## V9 HANDOFF (older): v9 pushed, CI done, flashed 2026-12-26 06:55 WIB
+
+### >>> LATEST (v9 pushed, CI queued) <<<
+- v8 hardware result: `din_high=1 din_low=0 din_input=1 int=1/1/1`,
+  `a3=a5/a5/a5 id90=a520/a520/a520 state_normal=a520 state_long50=a520`,
+  `rx90=01 01 01 01 01 01 01 a5 20 fd e5`, PRAM download failed 5 times.
+  v7 result: all 16 sweeps `bootid=a520 status=0x01 crc_ok=0`.
+- v9 patch committed and pushed to fork `ssstelarix/ios-angelican` main:
+  commit `2ff910d` (`xnu: 0069: FocalTech v9 register dumps, A5 wake and
+  boot-entry sweep`), blob sha `5e09cffa99a6cefd5d4ef459b24ae4ddba61dc9c` =
+  local `/tmp/p0069v9-full.patch` (sha256
+  `6bb99d3b90ddcbbf5ac90238fb135f46f236fd6b3dee1b9652b20ff6606fc2b0`).
+  v9 source in `/tmp/ftsv9/bsd/dev/angelican_touch.c` (2115 lines), gcc stub
+  syntax check clean; real XNU compile only via CI.
+- v9 changes: dump 0xA6/0xA5/0x02/0x9F/0x01 (0x01 len 8), one-time wake
+  write `{0xA5,0x00}` then read 0xA3, 12-way boot sweep (12 ms wait;
+  F1=0x50+55AA/55, 55AA, 55, FC=AA+55, BC=AA+55; phases `now`
+  {4,5,2,0,1,3} no reset and `rst` {0..5} with 5 ms reset pulse), then
+  existing v8 PRAM download. `FTS_MAX_PRAM_TRIES` = 2.
+- CI: `xnu-intel` run `51866875299` completed success 2026-12-26T00:46:44Z,
+  head `2ff910d`. Artifact `xnu-kernel` ID `17882875408`, digest
+  `fd623a45e25e633e8526e7a383882fbd3f3a939da93fe553327691ef3efeb48d`
+  matches user download `~/Downloads/xnu-kernel (3).zip`.
+- Extracted to `out/kernel`, SHA256SUMS OK; kernel 17,288,128 bytes sha256
+  `1f9c038cc62dcf10b000fccba3ff7076b58a7e6a375e463e7a8a9c5659c3241d`.
+  Payload `out/angelican.payload` 16,790,384 bytes sha256
+  `11f07e41393021d28e62e5b14bdce8cbd34aac41b7713c6c46d5a53bcd6a0f94`.
+  Shim `shim/out/shim-boot.img` 16,943,104 bytes sha256
+  `f112b4ab4067b3f11df3437fda8d25f1746970cc639b44bdde893e44ba99c925`,
+  ramdisk matches payload. Old shim saved `shim/out/shim-boot-v8.img` sha256
+  `c892aa62e086980c3fbf1fc780cc5be4898c17c8d78dfdb6bd922ebcccde43d6`.
+- User approved flashing `boot`; v9 shim flashed to `boot` and device rebooted
+  2026-12-26 ~08:20 WIB (fastboot flash OK, reboot OK).
+- v9 boot result (user text, partial): `FocalTech v9 sweep done: no boot id in
+  12 combinations`, all phase now/rst and all 6 cmds `bootid=a520 status=0x01
+  crc_ok=0`, `PRAM download failed 2 times; giving up resets, app-probe only`.
+  v9 reg dump and wake lines (`FocalTech v9 reg ...`, `v9 wake ...`) not yet
+  received; they are needed to choose the next step.
+- Next: get full v9 log (reg dumps 0xA6/0xA5/0x02/0x9F/0x01 and wake a3 result).
+- Note: temporary `/tmp/ghcli` was removed (tmp cleaned); GitHub API works
+  without auth for public runs. `.git/config` has gh credential helper from
+  `gh auth setup-git`.
+
+## OLD HANDOFF: ios-angelican (Redmi 9C / MT6765) - 2026-12-24 15:14 WIB
+
+Full handoff is in `/home/albertastra/Downloads/handoff-ios-angelican-focaltech.md`
+(Indonesian). Working fork / reference repo:
+https://github.com/ssstelarix/ios-angelican (local remote `fork`, `fork/main`
+tracked; `origin` is upstream `oulol/ios-angelican`). Summary:
+- Goal: FocalTech touchscreen on iOS 16.7.16 (iPhone X userland) on Redmi 9C.
+- Rootfs in `userdata` works, boots to lockscreen; do NOT touch/wipe `userdata`.
+- Shim flashed permanently to `boot` (with user approval); stock backup
+  `~/Downloads/boot.img`; prior shims `shim/out/shim-boot-v1..v4.img`.
+- Patch `xnu/patches/0069-angelican-focaltech-touch.patch` is now v6:
+  - v5 commit ca8e999 / CI run 51528972462 never obtained a runner
+    (job cancelled repeatedly with 0 steps); cancelled when v6 was pushed.
+  - v6 commit `3acb60f482dac63949be90eb0893f56e25f0d189` on fork
+    `ssstelarix/ios-angelican` main (identical tree to local worktree commit
+    a998525 in `/tmp/opencode/ios-angelican-v6`). Changes: PRAM writes 25-byte
+    payloads (total 32-byte FIFO), touch report read 3x23 bytes (total <=32),
+    vendor 1 ms reset pulse, 5 enter-boot retries, check frame byte 0x90.
+    Local raw patch sha256 `7e593867b175102670953abcc41c22d2639935c73e1485b9b72b2d3a4aff4c99`.
+  - CI run `xnu-intel` ID `51543278786` succeeded 2026-12-24 08:24 UTC
+    (attempt 2; attempt 1 cancelled before runner). Artifact `xnu-kernel`
+    ID 17755701537, digest
+    `3e676704e5ad94a91357e24b6b879d51fb9d0ef9906f39408e0a7f20b415d47a`
+    verified on downloaded `~/Downloads/xnu-kernel.zip` (61,934,836 bytes).
+  - Old v4 zip preserved as `~/Downloads/xnu-kernel-v4.zip`; v6 unpacked to
+    `out/kernel` (kernel.development.angelican 17,271,200 bytes, SHA256SUMS
+    match). Payload built with same cmdline + `out/angelican-fts.adt`:
+    size 16,773,504 bytes (v4 was 16,773,456), sha256
+    `f3cb0070128fe311cd7186139e5174f6c29ade7ce4aaea4131856222ee291c7e`.
+    Shim rebuilt: 16,926,720 bytes (same size as v4, different content),
+    sha256 `5b8f988e7da09070d9e85f61bcb122fabbe2e1381dca0baf5645051ae312b6e9`;
+    old shim saved as `shim/out/shim-boot-v4.img` (sha256
+    `21f768b0c9b51b1910b2634dc2cd2dd7b39df0be93ca3ba4140e423c3b3c9cf8`),
+    embedded ramdisk matches payload (cmp OK). Flashed `boot` and rebooted
+    16:37 WIB; fastboot OK, device booting.
+- Next: observe hardware log for v6 (`ANGELICAN TOUCH` / `FocalTech last
+  failure ... stage=...`), test swipe if lockscreen appears.
+
+---
+
+# Older notes from previous ios-sweet project (kept for reference)
+
 ## Agent handoff / active work (2026-10-15, latest)
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
